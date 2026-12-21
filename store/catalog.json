@@ -934,6 +934,62 @@
           "image": "images/icon-256.png"
         }
       }
+    },
+    {
+      "id": "easyrpg",
+      "name": "EasyRPG",
+      "tile": "EasyRPG",
+      "kind": "app",
+      "developer": "xboo1985",
+      "genre": "Emulator",
+      "players": "1",
+      "releasedate": "20261220T000000",
+      "accent": "#a07ae6",
+      "summary": "RPG Maker 2000/2003 games, with a Chinese game picker and a Chinese in-game settings menu.",
+      "description": "EasyRPG Player 0.8.1.1 (libretro core, aarch64) for RPG Maker 2000/2003 games. A Chinese/English game picker scans the roms/easyrpg folder on both cards for plain game folders and .zip, .lzh and .squashfs packs, and reads GBK titles from RPG_RT.ini so Chinese game names show correctly. The interface follows BananaOS's graphical profile: Pixelify Sans with a Fusion Pixel CJK fallback, accent and theme colours read from the system settings, and 3 px panels with a lit top band and a hard shadow. First run asks for Chinese or English and remembers the choice; long-press Home in a game opens a Chinese settings menu for shaders, scaling and controls. Long-press Select restarts the game, and quitting a game returns straight to the picker. Games, saves and caches in /data/roms/easyrpg stay untouched by an update or a removal. The app registers an [easyrpg] system on the shelf as a fallback and writes a 32x32 icon into the active theme; its installer and pre-remove hook are run by the Store so install and removal leave no registration behind. Made by xboo1985 (free software); the Store follows its GitHub releases.",
+      "icon": "apps/easyrpg/icon.png",
+      "screenshots": [
+        "apps/easyrpg/screen-top.png",
+        "apps/easyrpg/screen-bottom.png",
+        "apps/easyrpg/screen-picker.png"
+      ],
+      "devices": [
+        "rgds-plus"
+      ],
+      "release": {
+        "github": "xboo1985/easyrpg-banana",
+        "tag_prefix": "v",
+        "asset": "EasyRPG-{version}-aarch64.zip"
+      },
+      "package": {
+        "root": "EasyRPG",
+        "dest": "/storage/.config/rocknixds/easyrpg",
+        "check": "launch.sh",
+        "keep": [
+          "ui-lang.conf",
+          "menu-settings.conf"
+        ],
+        "executable": [
+          "launch.sh",
+          "install.sh",
+          "uninstall.sh",
+          "store-remove.sh"
+        ],
+        "version_file": "VERSION",
+        "version_match": "([0-9]+(?:[.][0-9]+)*)",
+        "post_install": "install.sh",
+        "pre_remove": "store-remove.sh"
+      },
+      "menu": {
+        "system": "easyrpg",
+        "folder": "/storage/.config/rocknixds/apps/easyrpg",
+        "entry": "EasyRPG.sh",
+        "launch": "launch.sh",
+        "ports": false,
+        "media": {
+          "image": "assets/icon-64.png"
+        }
+      }
     }
   ]
 }
