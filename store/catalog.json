@@ -1120,15 +1120,16 @@
       "developer": "xboo1985",
       "genre": "Emulator",
       "players": "1",
-      "releasedate": "20261220T000000",
+      "releasedate": "20261225T000000",
       "accent": "#a07ae6",
-      "summary": "支持 RG DS 与 RG DS Plus。运行 RPG Maker 2000/2003 游戏，支持中文游戏列表和游戏内设置。",
-      "description": "EasyRPG Player 0.8.2 (libretro core, aarch64) for RPG Maker 2000/2003 games. A Chinese/English game picker scans the roms/easyrpg folder on both cards for plain game folders and .zip, .lzh and .squashfs packs, and reads GBK titles from RPG_RT.ini so Chinese game names show correctly. The interface follows BananaOS's graphical profile: Pixelify Sans with a Fusion Pixel CJK fallback, accent and theme colours read from the system settings, and 3 px panels with a lit top band and a hard shadow. First run asks for Chinese or English and remembers the choice; long-press Home in a game opens a Chinese settings menu for shaders, scaling and controls. Long-press Select restarts the game, and quitting a game returns straight to the picker. Games, saves and caches in /data/roms/easyrpg stay untouched by an update or a removal. The app registers an [easyrpg] system on the shelf as a fallback and writes a 32x32 icon into the active theme; its installer and pre-remove hook are run by the Store so install and removal leave no registration behind. Made by xboo1985 (free software); the Store follows its GitHub releases.",
+      "summary": "支持 RG DS 与 RG DS Plus。APPDSUI 双屏选择器、114 款游戏离线图标与中文简介，上屏游玩、按 X 切换下屏原生菜单。",
+      "description": "Unofficial app, not affiliated with the BananaOS developers. EasyRPG Player 0.8.2 (aarch64 libretro core, SHA256 cd4e109f...) for RPG Maker 2000/2003 games on RG DS (640x480) and RG DS Plus (1024x768), running on stock banana-ui with no system patch. The redesigned APPDSUI dual-screen picker shows a 3-column grid of scraped game icons with filter chips and page dots on the upper screen, and the selected game title, author/source, Chinese synopsis and A/Y/X/B key bar on the lower screen (touch on the lower screen only). It scans both SD cards for game folders, ZIP/LZH packs and .squashfs/.sqsh images and decodes GBK titles from RPG_RT.ini. An offline database (assets/gameinfo.json) covers 114 RPG Maker 2000/2003 titles with 114 unified icons and 114 system shelf boxart images. In-game, the upper screen follows stock v0.7.1 input (B/Y stay on the upper screen in maps and battles); only X pauses the upper screen and pushes EasyRPG's native Scene_Menu onto the lower screen, with B stepping back and resuming the upper screen. RetroArch runs with video_driver = \"null\" and two pure-app DRM bridges drive the panels directly. First run asks Chinese or English once and remembers it; holding Select in a game restarts it; quitting a game returns straight to the picker. Only the visible page of 6 games is rendered, so startup stays fast with large libraries. Games and saves stay untouched by updates or removal. Free software (GPL-3.0); the Store follows its GitHub releases.",
       "icon": "apps/easyrpg/icon.png",
       "screenshots": [
         "apps/easyrpg/screen-top.png",
         "apps/easyrpg/screen-bottom.png",
-        "apps/easyrpg/screen-picker.png"
+        "apps/easyrpg/screen-gameplay-dialog.png",
+        "apps/easyrpg/screen-gameplay-status.png"
       ],
       "devices": [
         "rgds",
