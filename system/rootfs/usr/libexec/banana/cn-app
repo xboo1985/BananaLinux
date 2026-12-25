@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Manage only the launchers shipped by the CN wizard. Each app commits independently."""
+import hashlib
 import json
 import os
 import re
@@ -338,7 +339,18 @@ def ons(install, change):
     change(settings, prefs.encode())
 
 
-EASY_VERSION = b"0.6.4"
+EASY_VERSION = b"0.7.1"
+# Only changed files from the patched CN 0.6.4 payload may be replaced.
+EASY_064 = {
+    "VERSION": "20c121886eb4f762044c6507745f6494525432ac22b41f5a73a8e5bf15b8b90e",
+    "assets/THIRD_PARTY.md": "890b5db5e62de7dc6adf894f5b1287a47e5be1eff7abf5dadaa6b1ed9eda3ae4",
+    "easyrpg-menu.py": "9113df6537913605857429033e83d6055575f626e9500f586d0d8636902f5f06",
+    "easyrpg-picker.py": "bee17b63c10e8412e8d770ad8886ee3ad4deabe19640bae7d19a58640e509c64",
+    "langpick.py": "89b689f8ddadaa819267a6bd9c567d80dccd966ef5203fbec8fd0a713ae8216f",
+    "launch-game.sh": "22bd8f9aff44b628a317e49f34188881e051728aa740c215cc584c425e3dcdb9",
+    "runtime/core-info.txt": "b39a8033a55e68472c085ca92a8b3fd5970ded7b66eb9b66bce0456dde5b2df9",
+    "runtime/easyrpg_libretro.so": "79c56272a9a8cdce3ea33b02e3bf29d64959b0c71acd29356c1db037ab55275d"
+}
 EASY_TILE = b'#!/bin/sh\nexec /data/store/apps/easyrpg/launch.sh "$@"\n'
 EASY_SECTION = """[easyrpg]
 name = EasyRPG (RPG Maker 2000/2003)
@@ -364,7 +376,7 @@ def easy_state():
             return "external"
         return None
     # The Store replaces the launcher and VERSION. Never reclaim its installation.
-    if (script not in (None, EASY_TILE) or (version is not None and version.strip() != EASY_VERSION)
+    if ((app / "store-remove.sh").exists() or script not in (None, EASY_TILE) or (version is not None and version.strip() not in (EASY_VERSION, b"0.6.4"))
             or (sections and (len(sections) != 1 or EASY_SECTION not in systems))):
         return "external"
     return "managed"
@@ -383,9 +395,10 @@ def easyrpg(install, change):
     text = (read(systems) or b"").decode()
     core = DATA / "retroarch/cores/easyrpg_libretro.so"
     runtime = source / "runtime/easyrpg_libretro.so"
+    legacy = state == "managed" and (read(app / "VERSION") or b"").strip() == b"0.6.4"
     owned_core = read(marker) == b"with-core" or not core.exists()
     if install:
-        for name in ("easyrpg-menu.py", "easyrpg-picker.py", "launch.sh", "launch-game.sh",
+        for name in ("banana_ui.py", "easyrpg-menu.py", "easyrpg-picker.py", "launch.sh", "launch-game.sh",
                      "bin/commit-cache.py", "assets/gbk_table.bin", "runtime/easyrpg_libretro.so"):
             if not (source / name).is_file():
                 raise FileNotFoundError(name)
@@ -416,7 +429,8 @@ def easyrpg(install, change):
             dest = core
         payload = path.read_bytes()
         previous = read(dest)
-        if previous is not None and previous != payload:
+        if (previous is not None and previous != payload
+                and not (legacy and EASY_064.get(str(path.relative_to(source))) == hashlib.sha256(previous).hexdigest())):
             if install:
                 raise ValueError("preserve modified file: " + str(dest))
             continue

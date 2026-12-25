@@ -61,11 +61,11 @@ class Card(unittest.TestCase):
             import shutil
             shutil.copytree(os.environ["EASYRPG_FIXTURE"], src)
         else:
-            for name in ("easyrpg-menu.py", "easyrpg-picker.py", "launch.sh", "launch-game.sh",
+            for name in ("banana_ui.py", "easyrpg-menu.py", "easyrpg-picker.py", "launch.sh", "launch-game.sh",
                          "bin/commit-cache.py", "assets/gbk_table.bin", "runtime/easyrpg_libretro.so"):
                 (src / name).parent.mkdir(parents=True, exist_ok=True)
                 (src / name).write_bytes(b"payload")
-            (src / "VERSION").write_text("0.6.4\n")
+            (src / "VERSION").write_text("0.7.1\n")
         return self.data / "store/apps/easyrpg"
 
     def test_easy_lifecycle(self):
@@ -92,6 +92,17 @@ class Card(unittest.TestCase):
         self.assertEqual(systems.read_text(), "[gba]\nname = GBA\n")
         self.assertFalse(tile.exists() or core.exists() or (app / "launch.sh").exists())
         self.assertIsNone(self.g["easy_state"]())
+
+    def test_easy_upgrade(self):
+        app = self.easy_fixture()
+        self.main("add", "easyrpg")
+        (app / "VERSION").write_bytes(b"0.6.4\n")
+        (app / "ui-lang.conf").write_text("zh")
+        self.main("add", "easyrpg")
+        self.assertEqual((app / "VERSION").read_text().strip(), "0.7.1")
+        self.assertEqual((app / "ui-lang.conf").read_text(), "zh")
+        (app / "store-remove.sh").touch()
+        self.assertEqual(self.g["easy_state"](), "external")
 
     def test_easy_store_takeover(self):
         app = self.easy_fixture()

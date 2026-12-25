@@ -1,9 +1,8 @@
-Adapt the Store launcher to CN management, scale both displays and retain game saves.
+Preserve CN save caches, SD2 discovery and managed core ownership.
 Upstream: Not applicable (BananaOS CN integration)
 
-diff -ruN ez-original/apps/easyrpg/bin/unpack-zip.py ez-cn/apps/easyrpg/bin/unpack-zip.py
---- ez-original/apps/easyrpg/bin/unpack-zip.py
-+++ ez-cn/apps/easyrpg/bin/unpack-zip.py
+--- a/apps/easyrpg/bin/unpack-zip.py
++++ b/apps/easyrpg/bin/unpack-zip.py
 @@ -67,9 +67,8 @@
          print("unpack-zip: RPG_RT.ldb missing after extract", file=sys.stderr)
          shutil.rmtree(tmp, ignore_errors=True)
@@ -16,29 +15,9 @@ diff -ruN ez-original/apps/easyrpg/bin/unpack-zip.py ez-cn/apps/easyrpg/bin/unpa
 
 
  if __name__ == "__main__":
-diff -ruN ez-original/apps/easyrpg/easyrpg-menu.py ez-cn/apps/easyrpg/easyrpg-menu.py
---- ez-original/apps/easyrpg/easyrpg-menu.py
-+++ ez-cn/apps/easyrpg/easyrpg-menu.py
-@@ -211,11 +211,14 @@
- def run_menu():
-     vals = load_settings()
-     sdl, ttf = _load_sdl()
--    win = sdl.SDL_CreateWindow(b"EasyRPG Settings", 0, 0, 1024, 768, 0x00000004)
-+    win = sdl.SDL_CreateWindow(b"EasyRPG Settings", 0, 0, 1024, 768, 0x00001005)
-     if not win:
-         print("create window failed", file=sys.stderr)
-         return 1
-     ren = sdl.SDL_CreateRenderer(win, -1, 0x02 | 0x04) or sdl.SDL_CreateRenderer(win, -1, 0x01)  # ACCEL|VSYNC
-+    sdl.SDL_RenderSetLogicalSize.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-+    if not ren or sdl.SDL_RenderSetLogicalSize(ren, 1024, 768) != 0:
-+        return 1
-     font = ttf.TTF_OpenFont(FONT_PATH.encode("utf-8"), 28)
-     font_small = ttf.TTF_OpenFont(FONT_PATH.encode("utf-8"), 20)
-     joy = sdl.SDL_JoystickOpen(0)
-diff -ruN ez-original/apps/easyrpg/easyrpg-picker.py ez-cn/apps/easyrpg/easyrpg-picker.py
---- ez-original/apps/easyrpg/easyrpg-picker.py
-+++ ez-cn/apps/easyrpg/easyrpg-picker.py
-@@ -29,6 +29,7 @@
+--- a/apps/easyrpg/easyrpg-picker.py
++++ b/apps/easyrpg/easyrpg-picker.py
+@@ -28,6 +28,7 @@
      "/data/roms/EASYRPG",
      "/run/sd2/Roms/EASYRPG",
      "/data/roms/easyrpg",
@@ -46,38 +25,18 @@ diff -ruN ez-original/apps/easyrpg/easyrpg-picker.py ez-cn/apps/easyrpg/easyrpg-
      "/run/sd2/roms/easyrpg",
  ]
  RUN_RETROARCH = "/usr/libexec/banana/run-retroarch"
-@@ -64,7 +65,7 @@
-         if not os.path.isdir(base):
+@@ -83,7 +84,7 @@
              continue
+         # 1) 压缩包型游戏（跳过隐藏/缓存目录）。
          for root, dirs, files in os.walk(base):
--            dirs.sort()
-+            dirs[:] = sorted(n for n in dirs if not n.startswith(".") and n != "media")
+-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
++            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "media")
              for f in sorted(files):
-                 low = f.lower()
-                 if not (low.endswith(".ldb") or low.endswith((".zip", ".lzh", ".easyrpg", ".squashfs", ".sqsh"))):
-@@ -417,7 +418,7 @@
-     # RPDS Plus 双屏：只开一个普通窗口（上屏 DSI-2），vsync 呈现。
-     # 注意：KMSDRM 下 FULLSCREEN 窗口会黑屏（真机实测），必须用普通窗口。
-     # 双窗口逐帧重绘会闪烁，故固定单窗口 + 纹理缓存 + 只在变化时重绘。
--    SDL_WINDOW_SHOWN = 0x00000004
-+    SDL_WINDOW_SHOWN = 0x00001005  # shown + fullscreen desktop
-     win = sdl.SDL_CreateWindow(b"EasyRPG", 0, 0, 1024, 768, SDL_WINDOW_SHOWN)
-     if not win:
-         print("create window failed", file=sys.stderr)
-@@ -429,6 +430,9 @@
-     if not ren:
-         ren = sdl.SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE)
-     sdl._ren = ren
-+    sdl.SDL_RenderSetLogicalSize.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-+    if not ren or sdl.SDL_RenderSetLogicalSize(ren, 1024, 768) != 0:
-+        return None
-     font = ttf.TTF_OpenFont(FONT_PATH.encode("utf-8"), 28)
-     font_small = ttf.TTF_OpenFont(FONT_PATH.encode("utf-8"), 20)
-     joy = sdl.SDL_JoystickOpen(0)
-diff -ruN ez-original/apps/easyrpg/launch-game.sh ez-cn/apps/easyrpg/launch-game.sh
---- ez-original/apps/easyrpg/launch-game.sh
-+++ ez-cn/apps/easyrpg/launch-game.sh
-@@ -32,6 +32,7 @@
+                 if not f.lower().endswith(archive_exts):
+                     continue
+--- a/apps/easyrpg/launch-game.sh
++++ b/apps/easyrpg/launch-game.sh
+@@ -38,6 +38,7 @@
      GD=$(dirname "$g")
      # 稳定缓存目录：按游戏全路径 md5 命名（纯 ASCII），放 /data 持久分区
      KEY=$(printf '%s' "$g" | md5sum | cut -c1-12)
@@ -85,7 +44,7 @@ diff -ruN ez-original/apps/easyrpg/launch-game.sh ez-cn/apps/easyrpg/launch-game
      CACHE=/data/roms/easyrpg/.easyrpg-sqcache/$KEY
      STAMPF="$CACHE/.source-stamp"
      STAMP=$(stat -c '%Y-%s' "$g" 2>/dev/null)
-@@ -58,24 +59,17 @@
+@@ -64,24 +65,17 @@
          return 1
      fi
 
@@ -114,7 +73,7 @@ diff -ruN ez-original/apps/easyrpg/launch-game.sh ez-cn/apps/easyrpg/launch-game
      printf '%s' "$STAMP" > "$STAMPF" 2>/dev/null
      GAME="$CACHE"
      return 0
-@@ -88,6 +82,7 @@
+@@ -94,6 +88,7 @@
  unpack_zip() {
      g="$1"
      KEY=$(printf '%s' "$g" | md5sum | cut -c1-12)
@@ -122,7 +81,7 @@ diff -ruN ez-original/apps/easyrpg/launch-game.sh ez-cn/apps/easyrpg/launch-game
      CACHE=/data/roms/easyrpg/.easyrpg-zipcache/$KEY
      STAMPF="$CACHE/.source-stamp"
      STAMP=$(stat -c '%Y-%s' "$g" 2>/dev/null)
-@@ -96,7 +91,7 @@
+@@ -102,7 +97,7 @@
          GAME="$CACHE"
          return 0
      fi
@@ -131,9 +90,8 @@ diff -ruN ez-original/apps/easyrpg/launch-game.sh ez-cn/apps/easyrpg/launch-game
      printf '解包游戏，请稍候…\n' > "$D/bin/.unpack.status" 2>/dev/null
      if ! python3 "$D/bin/unpack-zip.py" "$g" "$CACHE"; then
          return 1
-diff -ruN ez-original/apps/easyrpg/launch.sh ez-cn/apps/easyrpg/launch.sh
---- ez-original/apps/easyrpg/launch.sh
-+++ ez-cn/apps/easyrpg/launch.sh
+--- a/apps/easyrpg/launch.sh
++++ b/apps/easyrpg/launch.sh
 @@ -3,7 +3,7 @@
  # 装核心/注册系统后打开选择器；选择器里按 Y → 开中文设置面板，
  # 面板关闭后自动回到选择器（不碰 RetroArch 英文菜单）。

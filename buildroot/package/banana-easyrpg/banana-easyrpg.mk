@@ -1,5 +1,5 @@
-# Corresponding source: https://github.com/xboo1985/easyrpg-banana/releases/tag/v0.6.4
-BANANA_EASYRPG_VERSION = 0.6.4
+# Corresponding source: https://github.com/xboo1985/easyrpg-banana/releases/tag/v0.7.1
+BANANA_EASYRPG_VERSION = 0.7.1
 BANANA_EASYRPG_SOURCE = EasyRPG-v$(BANANA_EASYRPG_VERSION)-BananaOS-aarch64.zip
 BANANA_EASYRPG_SITE = https://github.com/xboo1985/easyrpg-banana/releases/download/v$(BANANA_EASYRPG_VERSION)
 BANANA_EASYRPG_LICENSE = GPL-3.0

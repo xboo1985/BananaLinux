@@ -1165,7 +1165,7 @@
         "launch": "launch.sh",
         "ports": false,
         "media": {
-          "image": "assets/icon-64.png"
+          "image": "assets/icon.png"
         }
       }
     },
