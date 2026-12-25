@@ -1,0 +1,33 @@
+name: China Edition app audit
+on:
+  schedule:
+    - cron: '35 22 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'zjz1012/BananaLinux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/cn-audit
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: china-edition
+          path: cn
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /buildroot/package/*/*.mk
+            /system/rootfs/usr/share/banana/*/VERSION
+          persist-credentials: false
+      - name: Compare bundled versions with stable releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "China Edition commit $(git -C cn rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I tools/cn-audit/check.py cn | tee -a "$GITHUB_STEP_SUMMARY"
