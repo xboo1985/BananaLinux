@@ -19,6 +19,7 @@ RNDS_STORE_PLATFORM=banana），所以校验、布局与掌机菜单里的 Store
   /api/store/icon?id=...     应用图标（商店缓存或在线拉取）
   /api/store/shot?id=...&i=0 应用截图
 """
+import concurrent.futures
 import hashlib
 import html
 import json
@@ -33,23 +34,48 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.environ.get("CFM_DIR") or SELF_DIR
 CACHE_DIR = os.path.abspath(os.path.join(STATE_DIR, "store-cache"))
 STORE_DIR = os.environ.get("CFM_STORE_DIR") or "/data/store"
+DATA_ROOT = os.path.dirname(STORE_DIR.rstrip("/\\")) or "/"
 APPS_DIR = os.path.join(STORE_DIR, "apps")
 TILES_DIR = os.path.join(STORE_DIR, "tiles")
 GAMELIST = os.path.join(TILES_DIR, "gamelist.xml")
+PORTS_DIR = os.path.join(DATA_ROOT, "roms", "ports")
+PORTS_GAMELIST = os.path.join(PORTS_DIR, "gamelist.xml")
 STORE_DATA = os.path.join(STORE_DIR, "data")
 MEDIA_DIR = os.path.join(STORE_DATA, "media")
 CATALOG_CACHE = os.path.join(STORE_DATA, "catalog.json")
 LATEST_CACHE = os.path.join(STORE_DATA, "latest.json")
 PACKAGED_CATALOG = "/usr/share/banana/apps/store/catalog.json"
 STORE_CATALOG_PAGE = "https://github.com/zjz1012/BananaLinux/tree/china-edition"
-DEFAULT_CATALOG_URL = os.environ.get("CFM_STORE_CATALOG_URL") or (
-    "https://raw.githubusercontent.com/zjz1012/BananaLinux/china-edition/store/catalog.json")
-RAW_BASE = os.environ.get("CFM_STORE_RAW") or DEFAULT_CATALOG_URL.rsplit("/", 1)[0]
+# 国区目录强定位：原始目录 + 中文汉化目录，都固定在 china-edition 分支，
+# 不受系统内置商店刷新时写入 /data/store/data/catalog.json 的上游地址影响。
+CN_CATALOG_URL = "https://raw.githubusercontent.com/zjz1012/BananaLinux/china-edition/store/catalog.json"
+CN_CATALOG_ZH_URL = "https://raw.githubusercontent.com/zjz1012/BananaLinux/china-edition/store/catalog.zh-CN.json"
+DEFAULT_CATALOG_URL = CN_CATALOG_URL
+RAW_BASE = "https://raw.githubusercontent.com/zjz1012/BananaLinux/china-edition/store"
+# 随应用发布的国区目录权威副本：掌机网络不通时也用它，绝不会被内置商店改写。
+CN_CATALOG_LOCAL = os.path.join(SELF_DIR, "store-catalog", "catalog.json")
+CN_CATALOG_ZH_LOCAL = os.path.join(SELF_DIR, "store-catalog", "catalog.zh-CN.json")
+# CFM 自己的目录工作副本（含中文汉化），CLI 从这里读，独立于系统商店缓存。
+CN_WORK_DIR = os.path.join(CACHE_DIR, "cn-catalog")
+CN_WORK_CATALOG = os.path.join(CN_WORK_DIR, "catalog.json")
+CN_WORK_LATEST = os.path.join(CN_WORK_DIR, "latest.json")
+# 拉目录的镜像：掌机直连 raw.githubusercontent.com 常超时 / 被限流，
+# 这些镜像实测 0.5~2s 可取到同一份国区目录（内容 sha 一致）。
+CN_MIRRORS = [
+    lambda u: "https://gh-proxy.com/" + u,
+    lambda u: "https://cdn.jsdelivr.net/gh/zjz1012/BananaLinux@china-edition/store/"
+              + u.rsplit("/", 1)[-1],
+    lambda u: "https://ghfast.top/" + u,
+    lambda u: "https://fastly.jsdelivr.net/gh/zjz1012/BananaLinux@china-edition/store/"
+              + u.rsplit("/", 1)[-1],
+    lambda u: u,
+]
 API_TEMPLATE = os.environ.get("CFM_STORE_API") or "https://api.github.com/repos/{repo}/releases?per_page=100"
 DOWNLOAD_TEMPLATE = os.environ.get("CFM_STORE_DOWNLOAD") or "https://github.com/{repo}/releases/download/{tag}/{asset}"
 DEFAULT_MIRRORS = ["https://gh-proxy.com/", "https://ghfast.top/"]
@@ -115,7 +141,14 @@ def _find_cli():
 def _cli_env(extra=None):
     e = dict(os.environ)
     e["RNDS_STORE_PLATFORM"] = "banana"
-    e["RNDS_STORE_CATALOG"] = DEFAULT_CATALOG_URL
+    # 让 CLI 读 CFM 的国区工作副本（本地 file://），不再从被内置商店改写的
+    # /data/store/data/catalog.json 读取，也不再直连 GitHub 拉目录。
+    e["RNDS_STORE_CATALOG"] = _file_url(CN_WORK_CATALOG)
+    e["RNDS_STORE_DATA"] = CN_WORK_DIR
+    e["RNDS_STORE_RAW"] = RAW_BASE
+    # 版本检查的 GitHub API 也走镜像（实测 0.8s），避开掌机直连 20s 超时 / 403 限流
+    e["RNDS_STORE_API"] = os.environ.get("CFM_STORE_API") or (
+        "https://gh-proxy.com/https://api.github.com/repos/{repo}/releases?per_page=100")
     e["PYTHONIOENCODING"] = "utf-8"
     e["PYTHONUNBUFFERED"] = "1"
     if extra:
@@ -180,61 +213,199 @@ def _fail_zh(msg):
     return msg
 
 
+def _file_url(path):
+    return "file://" + urllib.parse.quote(os.path.abspath(path), safe="/")
+
+
+def _valid_catalog(d):
+    return isinstance(d, dict) and isinstance(d.get("apps"), list) and bool(d["apps"])
+
+
+def _mirror_raw(url):
+    """把直连 raw.githubusercontent.com 的绝对地址改走 gh-proxy 镜像。
+
+    目录里少数应用（如 pixelado-party）的图标 / 截图是绝对 raw URL，掌机直连会
+    fetch(timeout=30) 卡满 30s；改走镜像后 CLI 的 media_for 与 CFM 自己的图标接口
+    都能秒取。相对路径不动（由 RAW_BASE 解析到国区 raw base）。
+    """
+    if isinstance(url, str) and url.startswith("https://raw.githubusercontent.com/"):
+        return "https://gh-proxy.com/" + url
+    return url
+
+
+def _merge_zh(catalog, zh):
+    """把中文汉化目录（按 id 索引的 summary/description）叠加到应用条目，并把绝对 raw URL 改走镜像。"""
+    if not isinstance(catalog, dict):
+        return catalog
+    for a in catalog.get("apps", []):
+        if not isinstance(a, dict):
+            continue
+        if isinstance(zh, dict):
+            t = zh.get(a.get("id"))
+            if isinstance(t, dict):
+                for k in ("summary", "description", "name"):
+                    if t.get(k):
+                        a[k] = t[k]
+        if a.get("icon"):
+            a["icon"] = _mirror_raw(a["icon"])
+        if isinstance(a.get("screenshots"), list):
+            a["screenshots"] = [_mirror_raw(x) for x in a["screenshots"]]
+        rel = a.get("release")
+        if isinstance(rel, dict) and rel.get("url"):
+            rel["url"] = _mirror_raw(rel["url"])
+    return catalog
+
+
+def _catalog_source():
+    """当前目录来自哪里，给页面显示。"""
+    try:
+        with open(CN_WORK_CATALOG, encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("_source") or "国区 china-edition"
+    except Exception:
+        return "国区 china-edition"
+
+
+def _write_cn_catalog(d, source):
+    """把（已合并中文的）国区目录写到 CFM 工作副本，供 CLI 与页面共用。"""
+    try:
+        os.makedirs(CN_WORK_DIR, exist_ok=True)
+        d = dict(d)
+        d["_from"] = DEFAULT_CATALOG_URL
+        d["_source"] = source
+        tmp = CN_WORK_CATALOG + ".tmp-%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CN_WORK_CATALOG)
+        return True
+    except OSError:
+        return False
+
+
+def _fetch_cn_catalog(timeout=8):
+    """从镜像快速拉取国区原始目录 + 中文汉化目录，合并后写工作副本。
+
+    返回 (ok, source, error)。优先 gh-proxy / jsDelivr（掌机实测 0.5~2s），
+    直连 raw 放最后兜底；两个文件互相独立，中文缺失不影响原始目录使用。
+    """
+    nonce = str(int(time.time()))
+
+    def get_one(url):
+        for mk in CN_MIRRORS:
+            u = mk(url)
+            u += ("&" if "?" in u else "?") + "cb=" + nonce
+            b = _fetch(u, timeout=timeout, limit=8 << 20)
+            if b:
+                try:
+                    d = json.loads(b.decode("utf-8", "replace"))
+                    return d, u
+                except Exception:
+                    pass
+        return None, ""
+
+    cat, src = get_one(CN_CATALOG_URL)
+    if not _valid_catalog(cat):
+        return False, "", "国区目录所有下载源均不可用"
+    zh, _ = get_one(CN_CATALOG_ZH_URL)
+    merged = _merge_zh(cat, zh)
+    merged["_zh"] = bool(zh)
+    if not _write_cn_catalog(merged, src):
+        return False, "", "无法写入本地目录副本"
+    # 目录来自镜像时，绝对路径图标/截图走国区 raw base；镜像地址只用于拉目录 JSON。
+    return True, src, ""
+
+
+def _ensure_cn_catalog(background=True):
+    """确保有可用的国区工作副本：优先在线拉最新，失败则用随包权威副本。"""
+    ok, src, err = _fetch_cn_catalog(timeout=6 if background else 10)
+    if ok:
+        return True, src
+    # 回退到随应用发布的权威副本
+    try:
+        with open(CN_CATALOG_LOCAL, encoding="utf-8") as f:
+            cat = json.load(f)
+        try:
+            with open(CN_CATALOG_ZH_LOCAL, encoding="utf-8") as f:
+                zh = json.load(f)
+        except Exception:
+            zh = None
+        if _valid_catalog(cat):
+            merged = _merge_zh(cat, zh)
+            merged["_zh"] = bool(zh)
+            if _write_cn_catalog(merged, "随包国区目录副本"):
+                return True, "随包国区目录副本"
+    except Exception:
+        pass
+    return False, err
+
+
 def _load_catalog():
-    for p in (CATALOG_CACHE, PACKAGED_CATALOG):
+    """只读 CFM 的国区工作副本，绝不再读可能被内置商店改写成上游的地址。"""
+    for p in (CN_WORK_CATALOG, CN_CATALOG_LOCAL):
         try:
             with open(p, encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict) and isinstance(d.get("apps"), list):
+            if _valid_catalog(d):
                 return d
         except Exception:
             pass
     return {"apps": []}
 
 
-def _zh_cache():
-    key = hashlib.sha256(DEFAULT_CATALOG_URL.encode("utf-8")).hexdigest()[:16]
-    return os.path.join(CACHE_DIR, "catalog.zh-CN-" + key + ".json")
+def _fetch_release_cache(timeout=10, force=True):
+    """并行预取各 repo 的 releases 到 CN_WORK_DIR/api/<repo>.json，供 CLI 读本地文件。
 
-
-def _zh_data(raw):
+    CLI 的 resolve() 原本对每个 repo 串行访问 GitHub API（掌机 20s 超时 / 403 限流，
+    15 个应用能拖到 80s）。这里用镜像 + 多线程并发拉好，CLI 只需读本地 JSON。
+    force=True（手动刷新）时总是重新拉取，避免旧缓存把刚发布的新版本一直挡在外面；
+    拉取失败则保留旧缓存供 CLI 使用。返回 (api_template, ok_count, total)。repo 名含 '/' 时编码进文件名。
+    """
+    api_dir = os.path.join(CN_WORK_DIR, "api")
     try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    result = {}
-    for ident, row in data.items():
-        if isinstance(row, dict):
-            fields = {k: row[k].strip() for k in ("summary", "description", "genre")
-                      if isinstance(row.get(k), str) and row[k].strip()}
-            if fields:
-                result[ident] = fields
-    return result
+        os.makedirs(api_dir, exist_ok=True)
+    except OSError:
+        return None, 0, 0
+    repos = set()
+    for a in _load_catalog().get("apps", []):
+        rel = (a or {}).get("release") or {}
+        if rel.get("github"):
+            repos.add(rel["github"])
+    if not repos:
+        return None, 0, 0
 
+    def one(repo):
+        # CLI 用 API.format(repo=repo)，文件名须是 <repo>.json（repo 含 '/' 即子目录）
+        fn = os.path.join(api_dir, repo + ".json")
+        have = os.path.isfile(fn) and os.path.getsize(fn) > 64
+        if have and not force:
+            return True
+        nonce = int(time.time())
+        urls = [
+            "https://gh-proxy.com/https://api.github.com/repos/%s/releases?per_page=100&cb=%d" % (repo, nonce),
+            "https://api.github.com/repos/%s/releases?per_page=100" % repo,
+        ]
+        for u in urls:
+            b = _fetch(u, timeout=timeout, limit=12 << 20)
+            if b:
+                try:
+                    d = json.loads(b.decode("utf-8", "replace"))
+                    if isinstance(d, list):
+                        os.makedirs(os.path.dirname(fn), exist_ok=True)
+                        tmp = fn + ".tmp-%d" % os.getpid()
+                        with open(tmp, "w", encoding="utf-8") as f:
+                            json.dump(d, f, ensure_ascii=False)
+                        os.replace(tmp, fn)
+                        return True
+                except Exception:
+                    pass
+        return have
 
-def _refresh_zh():
-    # Optional presentation metadata. Never use this file for installation.
-    raw = _fetch(_raw_url("catalog.zh-CN.json"), timeout=5, limit=512 << 10)
-    if raw and _zh_data(raw):
-        _cache_write(_zh_cache(), raw)
-
-
-def _store_zh():
-    result = {}
-    paths = [_zh_cache()]
-    if not os.environ.get("CFM_STORE_CATALOG_URL"):
-        paths.insert(0, os.path.join(os.path.dirname(PACKAGED_CATALOG), "catalog.zh-CN.json"))
-    for path in paths:
-        try:
-            with open(path, "rb") as f:
-                data = _zh_data(f.read(512 << 10))
-        except OSError:
-            continue
-        for ident, fields in data.items():
-            result.setdefault(ident, {}).update(fields)
-    return result
+    ok = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for r in ex.map(one, sorted(repos)):
+            if r:
+                ok += 1
+    return _file_url(api_dir) + "/{repo}.json", ok, len(repos)
 
 
 def _catalog_map():
@@ -266,7 +437,7 @@ def _fetch(url, timeout=15, limit=8 << 20):
     for extra in (["-4"], []):
         try:
             r = subprocess.run(
-                ["curl", "-fsSL", "--max-time", str(timeout), "-A", "CananaFileManager/1.0.10"] + extra + [url],
+                ["curl", "-fsSL", "--max-time", str(timeout), "-A", "CananaFileManager/1.0.26"] + extra + [url],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 6,
             )
             if r.returncode == 0 and r.stdout:
@@ -276,7 +447,7 @@ def _fetch(url, timeout=15, limit=8 << 20):
         except Exception:
             pass
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "CananaFileManager/1.0.10"})
+        req = urllib.request.Request(url, headers={"User-Agent": "CananaFileManager/1.0.12"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = resp.read(limit + 1)
             return data if len(data) <= limit else None
@@ -368,10 +539,10 @@ def _state_zh(a):
 
 
 # ---------- 本地目录（/data/store/apps 与磁贴） ----------
-def _read_gamelist():
+def _read_gamelist(path=None):
     entries = []
     try:
-        root = ET.parse(GAMELIST).getroot()
+        root = ET.parse(path or GAMELIST).getroot()
     except Exception:
         return entries
     for g in root.findall("game"):
@@ -476,6 +647,10 @@ def _extras(cat_ids):
             except OSError:
                 pass
         size = _dir_size(p)
+        try:
+            mt = int(os.path.getmtime(p))
+        except OSError:
+            mt = 0
         out.append({
             "id": name,
             "name": ent.get("name") or name,
@@ -485,7 +660,10 @@ def _extras(cat_ids):
             "size_text": _human(size),
             "tile": tile_fn,
             "self": os.path.realpath(p) == os.path.realpath(SELF_DIR),
-            "icon": "/api/store/icon?id=" + urllib.parse.quote(name, safe=""),
+            "imported": name in _apps_manifest(),
+            "mtime": mt,
+            "icon": "/api/store/icon?id=" + urllib.parse.quote(name, safe="")
+                    + "&v=" + str(mt),
         })
     return out
 
@@ -508,6 +686,1076 @@ def _extra_image(ident):
             if b and _img_type(b):
                 return b
     return None
+
+
+# ---------- 本地应用 / 本地 Ports：ZIP 导入（多级目录识别 + 多级嵌套 ZIP 解压）与卸载 ----------
+# 规则（与机内原有文件一致）：
+#   本地应用 → /data/store/apps/<id>/ + 磁贴 /data/store/tiles/<名称>.sh + gamelist 条目 + 图标 images/<id>-icon.png
+#   本地 Ports → /data/roms/ports/<名称>.sh（+ 同名文件夹 / 资源）+ 图标 /data/roms/ports/images/<名称>.png + gamelist 条目
+MAX_IMPORT_ZIP = 2 << 30          # 单次上传 ZIP 上限 2 GiB
+MAX_IMPORT_UNZIP = 8 << 30        # 解压后累计上限 8 GiB（防压缩炸弹）
+MAX_IMPORT_FILES = 30000
+MAX_NEST_DEPTH = 4
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+APPS_MANIFEST = os.path.join(CACHE_DIR, "imported-apps.json")
+PORTS_MANIFEST = os.path.join(CACHE_DIR, "imported-ports.json")
+_PORT_HELPER_RE = re.compile(r"^(install|uninstall|setup|build|make|remove|stop)[-_a-z0-9]*\.sh$", re.I)
+_APP_HELPER_SH = ("start.sh", "stop.sh")
+
+
+def _manifest_load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else {}
+    except Exception:
+        return {}
+
+
+def _manifest_save(path, obj):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _apps_manifest():
+    return _manifest_load(APPS_MANIFEST)
+
+
+def _ports_manifest():
+    return _manifest_load(PORTS_MANIFEST)
+
+
+def _free_bytes(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except Exception:
+        try:
+            return shutil.disk_usage(path).free
+        except Exception:
+            return None
+
+
+def _zip_parts(name):
+    raw = (name or "").replace("\\", "/")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or raw.startswith("/") or any(p == ".." for p in parts):
+        return None
+    if any(p == "__MACOSX" or p.startswith("._") for p in parts):
+        return None
+    if any(p in (".git", "__pycache__", ".DS_Store") for p in parts):
+        return None
+    return parts
+
+
+class _ImportBudget(object):
+    def __init__(self):
+        self.bytes = 0
+        self.files = 0
+
+
+def _copytree_merge(src, dst):
+    for cur, dirs, files in os.walk(src):
+        rel = os.path.relpath(cur, src)
+        tdir = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(tdir, exist_ok=True)
+        for fn in files:
+            sp = os.path.join(cur, fn)
+            dp = os.path.join(tdir, fn)
+            if os.path.islink(sp):
+                try:
+                    if not os.path.exists(dp):
+                        os.symlink(os.readlink(sp), dp)
+                except OSError:
+                    pass
+                continue
+            shutil.copy2(sp, dp)
+
+
+def _extract_zip_safe(zpath, dest, budget, notes):
+    """安全解压一个 ZIP 到 dest（跳过越界路径 / __MACOSX，校验总大小、文件数、剩余空间）。"""
+    try:
+        z = zipfile.ZipFile(zpath)
+    except Exception as e:
+        notes.append("跳过无法打开的压缩包 %s（%s）" % (os.path.basename(zpath), e))
+        return False
+    ok_any = False
+    try:
+        infos = z.infolist()
+        need = 0
+        for zi in infos:
+            if zi.is_dir():
+                continue
+            parts = _zip_parts(zi.filename)
+            if not parts:
+                continue
+            need += max(0, zi.file_size)
+        if budget.bytes + need > MAX_IMPORT_UNZIP:
+            notes.append("压缩包展开后超过上限（%s），已停止导入" % _human(MAX_IMPORT_UNZIP))
+            return ok_any
+        os.makedirs(dest, exist_ok=True)
+        free = _free_bytes(dest)
+        if free is not None and free < need + (64 << 20):
+            notes.append("存储卡剩余空间不足（展开约需 %s）" % _human(need))
+            return ok_any
+        for zi in infos:
+            parts = _zip_parts(zi.filename)
+            if not parts:
+                continue
+            out_path = os.path.join(dest, *parts)
+            rp = os.path.realpath(out_path)
+            rd = os.path.realpath(dest)
+            if not (rp == rd or rp.startswith(rd + os.sep)):
+                continue
+            try:
+                if zi.is_dir():
+                    os.makedirs(out_path, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                raw_mode = (zi.external_attr >> 16) & 0o170000
+                if raw_mode == 0o120000:
+                    # 符号链接：仅允许指向包内已解出的相对路径，转成真实拷贝
+                    try:
+                        target = z.read(zi).decode("utf-8", "replace").strip().replace("\\", "/")
+                    except Exception:
+                        continue
+                    if not target or target.startswith("/") or ".." in target.split("/"):
+                        continue
+                    src_link = os.path.normpath(os.path.join(os.path.dirname(out_path), target))
+                    if not (src_link == rd or src_link.startswith(rd + os.sep)):
+                        continue
+                    if os.path.isdir(src_link):
+                        _copytree_merge(src_link, out_path)
+                    elif os.path.isfile(src_link):
+                        shutil.copy2(src_link, out_path)
+                    continue
+                if budget.files >= MAX_IMPORT_FILES:
+                    notes.append("压缩包文件数量超过上限（%d 个），已停止解压" % MAX_IMPORT_FILES)
+                    return ok_any
+                if budget.bytes + zi.file_size > MAX_IMPORT_UNZIP:
+                    notes.append("压缩包展开后超过上限（%s），已停止解压" % _human(MAX_IMPORT_UNZIP))
+                    return ok_any
+                with z.open(zi) as src, open(out_path, "wb") as dst:
+                    while True:
+                        b = src.read(256 * 1024)
+                        if not b:
+                            break
+                        dst.write(b)
+                        budget.bytes += len(b)
+                budget.files += 1
+                ok_any = True
+                perm = (zi.external_attr >> 16) & 0o777
+                if perm & 0o111:
+                    try:
+                        os.chmod(out_path, 0o755)
+                    except OSError:
+                        pass
+            except Exception as e:
+                notes.append("解压 %s 失败：%s" % ("/".join(parts), e))
+    finally:
+        try:
+            z.close()
+        except Exception:
+            pass
+    return ok_any
+
+
+def _expand_nested_zips(root, budget, notes):
+    """把解压目录里的内层 ZIP 逐个解到旁边的同名目录（最多 MAX_NEST_DEPTH 层，支持「压缩包套压缩包」）。"""
+    for _round in range(MAX_NEST_DEPTH):
+        found = []
+        for cur, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in ("__MACOSX", ".git", "__pycache__"))
+            for fn in sorted(files):
+                if fn.lower().endswith(".zip") and not fn.startswith("."):
+                    found.append(os.path.join(cur, fn))
+        if not found:
+            break
+        did = False
+        for zp in found:
+            if not os.path.isfile(zp):
+                continue
+            if not zipfile.is_zipfile(zp):
+                continue
+            base = zp[:-4]
+            dest = base + "__zip"
+            i = 2
+            while os.path.exists(dest):
+                dest = "%s__zip%d" % (base, i)
+                i += 1
+            os.makedirs(dest, exist_ok=True)
+            if _extract_zip_safe(zp, dest, budget, notes):
+                try:
+                    os.remove(zp)
+                except OSError:
+                    pass
+                did = True
+            else:
+                shutil.rmtree(dest, ignore_errors=True)
+        if not did:
+            break
+
+
+def _ver_tuple(v):
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else ()
+
+
+def _clean_pkg_name(name):
+    n = os.path.basename(str(name or "").replace("\\", "/").rstrip("/"))
+    if n.lower().endswith(".zip"):
+        n = n[:-4]
+    n = re.sub(r"__zip\d*$", "", n, flags=re.I)
+    n = re.sub(r"[-_ .]+v?\d+(?:\.\d+)+.*$", "", n, flags=re.I)
+    n = re.sub(r"[-_ .]+(?:aarch64|arm64|x86_64|amd64|rootdir|win64|linux).*$", "", n, flags=re.I)
+    n = n.strip(" -_.")
+    return n or "app"
+
+
+def _safe_display(name, fallback="app"):
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", str(name or ""))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:60] or fallback
+
+
+def _safe_tile_stem(name):
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', " ", str(name or ""))
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:48] or "app"
+
+
+def _app_id_of(name):
+    s = re.sub(r"[^a-z0-9._-]+", "-", str(name or "").lower()).strip("-._")
+    s = s[:40].strip("-._")
+    if not s or not re.match(r"^[a-z0-9]", s):
+        s = "app" + (("-" + s) if s else "")
+    return s
+
+
+def _xml_save(root, path):
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except OSError:
+        mode = None
+    try:
+        ET.indent(root, space="\t")
+    except Exception:
+        pass
+    body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
+    data = b"<?xml version='1.0' encoding='utf-8'?>\n" + body + b"\n"
+    tmp = path + ".cfm-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def _gamelist_upsert(path, entry, fields):
+    """在 gamelist.xml 里新增 / 更新一条 <game>（按 ./<entry> 匹配）；目录或文件不存在则新建。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pv = "./" + entry
+    try:
+        tree = ET.parse(path)
+        root = tree.getroot()
+    except Exception:
+        root = ET.Element("gameList")
+    for g in list(root.findall("game")):
+        pe = g.find("path")
+        pth = (pe.text or "") if pe is not None else ""
+        if pth in (pv, entry):
+            root.remove(g)
+    g = ET.SubElement(root, "game")
+    ET.SubElement(g, "path").text = pv
+    for k, v in fields:
+        if v:
+            ET.SubElement(g, k).text = str(v)
+    _xml_save(root, path)
+
+
+def _gamelist_remove(path, entry):
+    """从 gamelist.xml 删除 ./<entry> 并返回它引用的 image 字段；文件不存在或没这条返回 None。"""
+    pv = "./" + entry
+    try:
+        tree = ET.parse(path)
+        root = tree.getroot()
+    except Exception:
+        return None
+    found = False
+    img = ""
+    for g in list(root.findall("game")):
+        pe = g.find("path")
+        pth = (pe.text or "") if pe is not None else ""
+        if pth in (pv, entry):
+            ie = g.find("image")
+            if ie is not None and ie.text:
+                img = ie.text
+            root.remove(g)
+            found = True
+    if not found:
+        return None
+    try:
+        _xml_save(root, path)
+    except Exception:
+        return None
+    return img
+
+
+def _safe_under(rel, base):
+    rel = (rel or "").strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return None
+    p = os.path.join(base, rel)
+    try:
+        rp = os.path.realpath(p)
+        rb = os.path.realpath(base)
+        if (rp == rb or rp.startswith(rb + os.sep)) and os.path.isfile(rp):
+            return rp
+    except OSError:
+        pass
+    return None
+
+
+# ---- 本地应用：识别与安装 ----
+def _looks_like_version_file(p):
+    try:
+        if not os.path.isfile(p) or os.path.getsize(p) > 4096:
+            return False
+        with open(p, encoding="utf-8", errors="replace") as f:
+            t = f.read().strip()
+        return bool(t) and len(t) <= 40 and "\n" not in t
+    except OSError:
+        return False
+
+
+def _read_app_json(d):
+    p = os.path.join(d, "app.json")
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else {}
+    except Exception:
+        return {}
+
+
+def _app_candidate_reason(d):
+    if _read_app_json(d):
+        return "app.json"
+    for vf in ("VERSION", "version", "version.txt"):
+        if _looks_like_version_file(os.path.join(d, vf)):
+            return vf
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return ""
+    for n in names:
+        if n.lower().endswith(".sh") and not n.startswith(".") and os.path.isfile(os.path.join(d, n)):
+            return "sh"
+    return ""
+
+
+def _find_app_candidates(root):
+    cands = []
+
+    def walk(d, depth):
+        if depth > 6:
+            return
+        if _app_candidate_reason(d):
+            cands.append(d)
+            return
+        try:
+            subs = sorted(os.listdir(d))
+        except OSError:
+            return
+        for n in subs:
+            if n.startswith(".") or n in ("__MACOSX", "__pycache__"):
+                continue
+            p = os.path.join(d, n)
+            if os.path.isdir(p) and not os.path.islink(p):
+                walk(p, depth + 1)
+
+    walk(root, 0)
+    return cands
+
+
+def _find_app_icon(d, aj):
+    cands = []
+    menu = aj.get("menu") if isinstance(aj.get("menu"), dict) else {}
+    med = menu.get("media") if isinstance(menu.get("media"), dict) else {}
+    for k in ("image", "box"):
+        if med.get(k):
+            cands.append(str(med[k]))
+    for rel in ("images/icon-256.png", "images/icon.png", "assets/icon-256.png", "assets/icon.png",
+                "icon-256.png", "icon.png", "images/icon-256.jpg", "icon.jpg", "icon.webp",
+                "images/icon.webp", "media/box/icon.png"):
+        cands.append(rel)
+    scan_dirs = []
+    for sub in ("", "images", "assets", "media", "media/box"):
+        sd = os.path.join(d, sub) if sub else d
+        if os.path.isdir(sd):
+            scan_dirs.append(sd)
+    for sd in scan_dirs:
+        try:
+            ns = sorted(os.listdir(sd))
+        except OSError:
+            continue
+        base = os.path.basename(sd).lower()
+        for n in ns:
+            p = os.path.join(sd, n)
+            if not os.path.isfile(p):
+                continue
+            low = n.lower()
+            if not low.endswith(IMG_EXTS):
+                continue
+            if base in ("images", "assets") or "icon" in low:
+                cands.append(os.path.relpath(p, d).replace(os.sep, "/"))
+    seen = set()
+    for rel in cands:
+        r = str(rel).replace("\\", "/").strip()
+        if not r or r in seen or ".." in r.split("/") or r.startswith("/"):
+            continue
+        seen.add(r)
+        p = os.path.join(d, r)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "rb") as f:
+                head = f.read(16)
+            if _img_type(head):
+                return p, r
+        except OSError:
+            continue
+    return "", ""
+
+
+def _find_app_launch(d, name, ident, aj):
+    pkg = aj.get("package") if isinstance(aj.get("package"), dict) else {}
+    menu = aj.get("menu") if isinstance(aj.get("menu"), dict) else {}
+    for cand in (menu.get("launch"), pkg.get("launch"), "launch.sh", "start.sh"):
+        if isinstance(cand, str) and cand:
+            r = cand.replace("\\", "/").lstrip("./")
+            if ".." not in r.split("/"):
+                p = os.path.join(d, *r.split("/"))
+                if os.path.isfile(p):
+                    return r
+    try:
+        shs = sorted(n for n in os.listdir(d)
+                     if n.lower().endswith(".sh") and not n.startswith(".") and os.path.isfile(os.path.join(d, n)))
+    except OSError:
+        shs = []
+    lowered = {n.lower(): n for n in shs}
+    for key in (_safe_tile_stem(name).lower() + ".sh", ident + ".sh"):
+        if key in lowered:
+            return lowered[key]
+    real = [n for n in shs if n.lower() not in _APP_HELPER_SH]
+    if real:
+        return real[0]
+    if shs:
+        return shs[0]
+    return ""
+
+
+def _read_version_of(d):
+    for vf in ("VERSION", "version", "version.txt"):
+        try:
+            with open(os.path.join(d, vf), encoding="utf-8", errors="replace") as f:
+                t = f.read().strip()
+            if t:
+                return t.splitlines()[0].strip()[:40]
+        except OSError:
+            continue
+    return ""
+
+
+def _chmod_scripts(root):
+    for cur, dirs, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(cur, fn)
+            if os.path.islink(p):
+                continue
+            low = fn.lower()
+            try:
+                if low.endswith(".sh"):
+                    os.chmod(p, 0o755)
+                    continue
+                with open(p, "rb") as f:
+                    head = f.read(4)
+                if head[:2] in (b"#!",) or head == b"\x7fELF":
+                    os.chmod(p, 0o755)
+            except OSError:
+                continue
+
+
+def _install_local_app(cand_dir, hint_name, notes):
+    """把识别到的应用目录安装为本地应用：/data/store/apps/<id>/ + 磁贴 + gamelist + 图标。"""
+    aj = _read_app_json(cand_dir)
+    disp = _safe_display(aj.get("name") or _clean_pkg_name(hint_name or os.path.basename(cand_dir)))
+    ident = _app_id_of(disp)
+    if not ID_RE.match(ident):
+        return {"ok": False, "kind": "app", "name": disp, "id": ident, "error": "应用名无法生成合法目录名"}
+    launch = _find_app_launch(cand_dir, disp, ident, aj)
+    if not launch:
+        return {"ok": False, "kind": "app", "name": disp, "id": ident,
+                "error": "没有找到启动脚本（需要 launch.sh / <名称>.sh 等）"}
+    version = _read_version_of(cand_dir) or str(aj.get("version") or "").strip()
+    target = os.path.join(APPS_DIR, ident)
+    is_self = os.path.realpath(target) == os.path.realpath(SELF_DIR)
+    if is_self:
+        cur_ver = _read_version_of(SELF_DIR)
+        if not cur_ver:
+            try:
+                with open(os.path.join(SELF_DIR, "CananaFileManager.py"), encoding="utf-8", errors="replace") as f:
+                    m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', f.read(4096))
+                cur_ver = m.group(1) if m else ""
+            except OSError:
+                cur_ver = ""
+        if cur_ver and version and _ver_tuple(version) < _ver_tuple(cur_ver):
+            return {"ok": False, "kind": "app", "name": disp, "id": ident, "version": version,
+                    "error": "这是当前管理器自身：包内版本 %s 低于正在运行的 %s，不能降级覆盖" % (version, cur_ver)}
+    existed = os.path.isdir(target)
+    try:
+        os.makedirs(APPS_DIR, exist_ok=True)
+        _copytree_merge(cand_dir, target)
+        _chmod_scripts(target)
+    except Exception as e:
+        return {"ok": False, "kind": "app", "name": disp, "id": ident, "error": "写入应用目录失败：%s" % e}
+
+    # 磁贴脚本：与机内既有磁贴同为「一行 exec '<应用目录>/<启动脚本>' "$@"」
+    os.makedirs(TILES_DIR, exist_ok=True)
+    tile_stem = _safe_tile_stem(disp)
+    tile_fn = tile_stem + ".sh"
+    owners = _tile_targets()
+    if tile_fn in owners and owners.get(tile_fn) not in (ident, None):
+        tile_stem = _safe_tile_stem(disp + " " + ident)
+        tile_fn = tile_stem + ".sh"
+    launch_path = "/data/store/apps/%s/%s" % (ident, launch.lstrip("/"))
+    try:
+        with open(os.path.join(TILES_DIR, tile_fn), "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n# %s，本地应用（由 CananaFileManager 导入）\nexec '%s' \"$@\"\n" % (
+                disp.replace("\n", " "), launch_path.replace("'", "'\\''")))
+        os.chmod(os.path.join(TILES_DIR, tile_fn), 0o755)
+    except OSError as e:
+        return {"ok": False, "kind": "app", "name": disp, "id": ident, "error": "写入磁贴脚本失败：%s" % e}
+
+    # 图标：拷到 /data/store/tiles/images/<id>-icon.<ext>，与商店安装的命名规则一致
+    icon_rel = ""
+    icon_src, _rel = _find_app_icon(cand_dir, aj)
+    if icon_src:
+        ext_ = os.path.splitext(icon_src)[1].lower() or ".png"
+        img_dir = os.path.join(TILES_DIR, "images")
+        try:
+            os.makedirs(img_dir, exist_ok=True)
+            icon_name = "%s-icon%s" % (ident, ext_)
+            shutil.copyfile(icon_src, os.path.join(img_dir, icon_name))
+            icon_rel = "./images/" + icon_name
+        except OSError:
+            icon_rel = ""
+
+    fields = [
+        ("name", disp),
+        ("desc", str(aj.get("summary") or aj.get("description") or "")[:2000]),
+        ("image", icon_rel),
+        ("developer", str(aj.get("developer") or "")),
+        ("genre", str(aj.get("genre") or "")),
+    ]
+    try:
+        _gamelist_upsert(GAMELIST, tile_fn, fields)
+    except Exception as e:
+        notes.append("写入菜单条目失败（%s）：%s" % (disp, e))
+
+    man = _apps_manifest()
+    man[ident] = {"name": disp, "tile": tile_fn, "launch": launch, "version": version,
+                  "icon": icon_rel, "imported_at": int(time.time()), "source": "zip"}
+    _manifest_save(APPS_MANIFEST, man)
+    return {"ok": True, "kind": "app", "name": disp, "id": ident, "version": version,
+            "tile": tile_fn, "action": "updated" if existed else "installed"}
+
+
+def _install_apps_from_tree(root, hint_name, notes):
+    items = []
+    cands = _find_app_candidates(root)
+    if not cands:
+        return items
+    for d in cands:
+        rel = os.path.relpath(d, root)
+        hint = hint_name if rel in (".", "") else os.path.basename(d)
+        try:
+            r = _install_local_app(d, hint, notes)
+        except Exception as e:
+            r = {"ok": False, "kind": "app", "name": os.path.basename(d), "error": str(e)}
+        items.append(r)
+    return items
+
+
+# ---- 本地 Ports：识别、安装、图标、列表与卸载 ----
+def _port_protect_reason(stem):
+    low = (stem or "").lower()
+    if low == "portmaster":
+        return "PortMaster 是商店组件与运行库，请在「在线商店」里管理"
+    if _PORT_HELPER_RE.match((stem or "") + ".sh") or low.endswith("-install") or low.endswith("_install"):
+        return "这是安装 / 卸载脚本，不当作 Ports 游戏卸载"
+    return ""
+
+
+def _port_img_in_dir(d, stem):
+    try:
+        ns = sorted(os.listdir(d))
+    except OSError:
+        return ""
+    sl = stem.lower()
+    cand = []
+    for n in ns:
+        p = os.path.join(d, n)
+        if not os.path.isfile(p):
+            continue
+        st_, ext_ = os.path.splitext(n)
+        if st_.lower() == sl and ext_.lower() in IMG_EXTS:
+            cand.append(p)
+    if not cand:
+        return ""
+    cand.sort(key=lambda x: (0 if x.lower().endswith(".png") else 1, x))
+    return cand[0]
+
+
+def _port_icon_path(stem):
+    """按机内约定找 Ports 图标：roms/ports/images/<名称>.png 优先，其次根目录 / 同名文件夹 / media / gamelist。"""
+    if not stem or "/" in stem or "\\" in stem or stem.startswith("."):
+        return ""
+    for d in (os.path.join(PORTS_DIR, "images"), PORTS_DIR,
+              os.path.join(PORTS_DIR, "media", "box"), os.path.join(PORTS_DIR, "media"),
+              os.path.join(PORTS_DIR, stem)):
+        if os.path.isdir(d):
+            hit = _port_img_in_dir(d, stem)
+            if hit:
+                return hit
+    sd = os.path.join(PORTS_DIR, stem)
+    if os.path.isdir(sd):
+        for nm in ("icon.png", "icon.jpg", "icon.webp", "box.png", "box.jpg", "cover.png", "logo.png"):
+            p = os.path.join(sd, nm)
+            if os.path.isfile(p):
+                return p
+        try:
+            for cur, dirs, files in os.walk(sd):
+                if os.path.relpath(cur, sd).count(os.sep) >= 1:
+                    dirs[:] = []
+                for fn in sorted(files):
+                    if "icon" in fn.lower() and fn.lower().endswith(IMG_EXTS):
+                        return os.path.join(cur, fn)
+        except OSError:
+            pass
+    for e in _read_gamelist(PORTS_GAMELIST):
+        if e.get("tile") == stem + ".sh" and e.get("image"):
+            p = _safe_under(e["image"], PORTS_DIR)
+            if p:
+                return p
+    return ""
+
+
+def _ensure_port_icon(stem):
+    """导入后保证图标在 /data/roms/ports/images/<名称>.<ext>，掌机 Ports 栏据此显示图标。"""
+    hit = _port_icon_path(stem)
+    if not hit:
+        return ""
+    images = os.path.join(PORTS_DIR, "images")
+    try:
+        if os.path.dirname(os.path.realpath(hit)) == os.path.realpath(images):
+            return os.path.basename(hit)
+        ext_ = os.path.splitext(hit)[1].lower() or ".png"
+        os.makedirs(images, exist_ok=True)
+        dest = os.path.join(images, stem + ext_)
+        if os.path.realpath(hit) != os.path.realpath(dest):
+            shutil.copyfile(hit, dest)
+        return os.path.basename(dest)
+    except OSError:
+        return os.path.basename(hit)
+
+
+def _port_find_units(root):
+    """在解压目录里找 Ports 单元：
+    mode=folder  → 单个 port 文件夹（如 Game/Game.sh），拷到 roms/ports/Game/ 并生成 roms/ports/Game.sh 启动器
+    mode=overlay → ports 根（如 roms/ports/ 或平铺的 Game.sh + Game/ + images/），内容直接合并进 roms/ports
+    """
+    units = []
+
+    def sh_stems(d):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return []
+        out = []
+        for n in names:
+            if n.startswith(".") or not n.lower().endswith(".sh"):
+                continue
+            if not os.path.isfile(os.path.join(d, n)):
+                continue
+            if _PORT_HELPER_RE.match(n):
+                continue
+            out.append(n[:-3])
+        return out
+
+    def walk(d, depth):
+        if depth > 8:
+            return
+        stems = sh_stems(d)
+        if stems:
+            # 这一层就是 Ports 根（例如 包名/Ports/Balatro for RGDSplus.sh + BalatroDual/）：
+            # 同级子文件夹（如 BalatroDual/ 里的 launch.sh、installer/ 等）是 Ports 的负载文件，
+            # 不再往里递归寻找启动脚本，避免把 launch.sh / dual_touch.sh 等误识别成新 Ports。
+            base = os.path.basename(d)
+            if len(stems) == 1 and base.lower() == stems[0].lower():
+                units.append({"mode": "folder", "dir": d, "stem": stems[0], "base": base})
+            else:
+                units.append({"mode": "overlay", "dir": d, "stems": stems})
+            return
+        try:
+            subs = sorted(os.listdir(d))
+        except OSError:
+            return
+        for n in subs:
+            if n.startswith("."):
+                continue
+            p = os.path.join(d, n)
+            if os.path.isdir(p) and not os.path.islink(p):
+                walk(p, depth + 1)
+
+    walk(root, 0)
+    return units
+
+
+def _install_ports_from_tree(root, notes):
+    items = []
+    units = _port_find_units(root)
+    if not units:
+        return items
+    man = _ports_manifest()
+    for u in units:
+        if u["mode"] == "folder":
+            stem = u["stem"]
+            base = u["base"]
+            src = u["dir"]
+            try:
+                os.makedirs(PORTS_DIR, exist_ok=True)
+                dst_dir = os.path.join(PORTS_DIR, base)
+                overwritten = os.path.exists(dst_dir) or os.path.exists(os.path.join(PORTS_DIR, stem + ".sh"))
+                _copytree_merge(src, dst_dir)
+                _chmod_scripts(dst_dir)
+                # 根启动器：cd 进同名文件夹再执行里面的 <stem>.sh（Ports 栏只列 roms/ports/*.sh）
+                launcher = os.path.join(PORTS_DIR, stem + ".sh")
+                inner = None
+                try:
+                    for fn in sorted(os.listdir(dst_dir)):
+                        if fn.lower() == (stem + ".sh").lower() and os.path.isfile(os.path.join(dst_dir, fn)):
+                            inner = fn
+                            break
+                except OSError:
+                    inner = None
+                with open(launcher, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n# %s（由 CananaFileManager 导入的本地 Ports）\n"
+                            "cd \"$(dirname \"$0\")/%s\" || exit 1\nexec ./%s \"$@\"\n" % (
+                                stem.replace("\n", " "), base.replace('"', ""), inner or (stem + ".sh")))
+                os.chmod(launcher, 0o755)
+            except Exception as e:
+                items.append({"ok": False, "kind": "ports", "stem": stem, "name": stem, "error": "写入失败：%s" % e})
+                continue
+            # 文件夹旁边并排的 <名称>.png（PortMaster 常见布局：Game/ 与 Game.png 同级）也收集为图标
+            try:
+                parent = os.path.dirname(src)
+                for fn in sorted(os.listdir(parent)):
+                    fp = os.path.join(parent, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    st_, ext_ = os.path.splitext(fn)
+                    if st_.lower() in (stem.lower(), base.lower()) and ext_.lower() in IMG_EXTS:
+                        img_dir = os.path.join(PORTS_DIR, "images")
+                        os.makedirs(img_dir, exist_ok=True)
+                        dest = os.path.join(img_dir, stem + ext_.lower())
+                        if not os.path.exists(dest):
+                            shutil.copyfile(fp, dest)
+                        break
+            except OSError:
+                pass
+            icon_file = _ensure_port_icon(stem)
+            ent = None
+            for e in _read_gamelist(PORTS_GAMELIST):
+                if e.get("tile") == stem + ".sh":
+                    ent = e
+                    break
+            fields = [("name", (ent or {}).get("name") or stem)]
+            if (ent or {}).get("desc"):
+                fields.append(("desc", ent["desc"]))
+            if icon_file:
+                fields.append(("image", "./images/" + icon_file))
+            try:
+                _gamelist_upsert(PORTS_GAMELIST, stem + ".sh", fields)
+            except Exception as e:
+                notes.append("写入 Ports 菜单条目失败（%s）：%s" % (stem, e))
+            files = [stem + ".sh", base + "/"]
+            if icon_file:
+                files.append("images/" + icon_file)
+            old = man.get(stem) or {}
+            prev_files = old.get("files") or []
+            man[stem] = {"name": (ent or {}).get("name") or stem, "imported_at": int(time.time()),
+                         "files": sorted(set(prev_files) | set(files))}
+            items.append({"ok": True, "kind": "ports", "stem": stem, "name": man[stem]["name"],
+                          "action": "updated" if overwritten else "installed", "icon": bool(icon_file)})
+            continue
+
+        # overlay：把该目录的内容按原结构合并进 /data/roms/ports
+        src = u["dir"]
+        stems = u["stems"]
+        try:
+            os.makedirs(PORTS_DIR, exist_ok=True)
+            before = set(os.listdir(PORTS_DIR))
+            _copytree_merge(src, PORTS_DIR)
+            _chmod_scripts(PORTS_DIR)
+            after = set(os.listdir(PORTS_DIR))
+            new_top = sorted(after - before)
+        except Exception as e:
+            for stem in stems:
+                items.append({"ok": False, "kind": "ports", "stem": stem, "name": stem, "error": "写入失败：%s" % e})
+            continue
+        # overlay 顶层的新条目：单 port 时全部归它；多 port 时按名称归属
+        def owned_by(stem, top):
+            tl = top.rstrip("/").lower()
+            sl = stem.lower()
+            if tl == sl or tl == sl + ".sh" or tl.startswith(sl + ".") or tl.startswith(sl + "-") or tl.startswith(sl + "_"):
+                return True
+            return False
+        for stem in stems:
+            overwritten = (stem + ".sh") in before
+            icon_file = _ensure_port_icon(stem)
+            ent = None
+            for e in _read_gamelist(PORTS_GAMELIST):
+                if e.get("tile") == stem + ".sh":
+                    ent = e
+                    break
+            fields = [("name", (ent or {}).get("name") or stem)]
+            if (ent or {}).get("desc"):
+                fields.append(("desc", ent["desc"]))
+            if icon_file:
+                fields.append(("image", "./images/" + icon_file))
+            try:
+                _gamelist_upsert(PORTS_GAMELIST, stem + ".sh", fields)
+            except Exception as e:
+                notes.append("写入 Ports 菜单条目失败（%s）：%s" % (stem, e))
+            if len(stems) == 1:
+                mine = [t if os.path.isdir(os.path.join(PORTS_DIR, t)) else t for t in new_top]
+            else:
+                mine = [t for t in new_top if owned_by(stem, t)]
+            for rel in (stem + ".sh",):
+                if rel not in mine:
+                    mine.append(rel)
+            if icon_file:
+                rel = "images/" + icon_file
+                if rel not in mine:
+                    mine.append(rel)
+            old = man.get(stem) or {}
+            prev = old.get("files") or []
+            man[stem] = {"name": (ent or {}).get("name") or stem, "imported_at": int(time.time()),
+                         "files": sorted(set(prev) | set(mine))}
+            items.append({"ok": True, "kind": "ports", "stem": stem, "name": man[stem]["name"],
+                          "action": "updated" if overwritten else "installed", "icon": bool(icon_file)})
+    _manifest_save(PORTS_MANIFEST, man)
+    return items
+
+
+def _ports_list():
+    """本地 Ports 列表：/data/roms/ports 下每个 .sh 启动器即一个 Ports 入口。"""
+    try:
+        names = sorted(os.listdir(PORTS_DIR))
+    except OSError:
+        return []
+    gl = {e["tile"]: e for e in _read_gamelist(PORTS_GAMELIST)}
+    man = _ports_manifest()
+    out = []
+    for fn in names:
+        if fn.startswith(".") or not fn.lower().endswith(".sh"):
+            continue
+        p = os.path.join(PORTS_DIR, fn)
+        if not os.path.isfile(p):
+            continue
+        stem = fn[:-3]
+        ent = gl.get(fn, {})
+        meta = man.get(stem) or {}
+        try:
+            stt = os.stat(p)
+            mt = int(stt.st_mtime)
+            size = stt.st_size
+        except OSError:
+            mt, size = 0, 0
+        d = os.path.join(PORTS_DIR, stem)
+        if os.path.isdir(d):
+            size += _dir_size(d)
+        prot = _port_protect_reason(stem)
+        ico = _port_icon_path(stem)
+        out.append({
+            "stem": stem,
+            "name": ent.get("name") or meta.get("name") or stem,
+            "desc": ent.get("desc") or "",
+            "size": size, "size_text": _human(size),
+            "mtime": mt,
+            "protected": prot,
+            "imported": stem in man,
+            "has_icon": bool(ico),
+            "icon": ("/api/store/port_icon?name=" + urllib.parse.quote(stem, safe="")
+                     + "&v=" + str(mt)) if ico else "",
+        })
+    return out
+
+
+def _port_remove(q):
+    stem = _q1(q, "name").strip()
+    if not stem or "/" in stem or "\\" in stem or stem.startswith(".") or ".." in stem:
+        return _json({"ok": False, "error": "Ports 名称无效"}, 400)
+    prot = _port_protect_reason(stem)
+    if prot:
+        return _json({"ok": False, "error": prot}, 403)
+    man = _ports_manifest()
+    meta = man.get(stem) or {}
+    launcher = os.path.join(PORTS_DIR, stem + ".sh")
+    if not os.path.isfile(launcher) and not meta:
+        return _json({"ok": False, "error": "这个 Ports 游戏不存在"}, 404)
+    base_rp = os.path.realpath(PORTS_DIR)
+    removed = []
+    errors = []
+
+    def inside(p):
+        rp = os.path.realpath(p)
+        return rp == base_rp or rp.startswith(base_rp + os.sep) or os.path.dirname(rp) == base_rp
+
+    def rm_file(p):
+        try:
+            rp = os.path.realpath(p)
+            if not rp.startswith(base_rp + os.sep):
+                return
+            if os.path.isfile(rp) or os.path.islink(rp):
+                os.remove(rp)
+                removed.append(os.path.relpath(rp, base_rp).replace(os.sep, "/"))
+        except OSError as e:
+            errors.append(str(e))
+
+    def rm_entry(rel):
+        rel = str(rel or "").replace("\\", "/").strip("/")
+        if not rel or ".." in rel.split("/"):
+            return
+        p = os.path.join(PORTS_DIR, *rel.split("/"))
+        rp = os.path.realpath(p)
+        if not rp.startswith(base_rp + os.sep):
+            return
+        try:
+            if os.path.isdir(rp) and not os.path.islink(rp):
+                shutil.rmtree(rp)
+                removed.append(rel.rstrip("/") + "/")
+            elif os.path.exists(rp):
+                os.remove(rp)
+                removed.append(rel)
+        except OSError as e:
+            errors.append(str(e))
+
+    # 1) 清单里记录的本次导入写入的条目（支持含空格 / 特殊文件夹名，卸载无残留）
+    for rel in (meta.get("files") or []):
+        rm_entry(rel)
+    # 2) 通用约定：启动器、同名文件夹、各处图标
+    rm_entry(stem + ".sh")
+    rm_entry(stem + "/")
+    for d in (os.path.join(PORTS_DIR, "images"), PORTS_DIR,
+              os.path.join(PORTS_DIR, "media", "box"), os.path.join(PORTS_DIR, "media")):
+        hit = _port_img_in_dir(d, stem)
+        if hit:
+            rm_file(hit)
+    # 3) gamelist 条目（并清掉不再被引用的图片）
+    gl_img = _gamelist_remove(PORTS_GAMELIST, stem + ".sh")
+    still_used = set()
+    for e in _read_gamelist(PORTS_GAMELIST):
+        if e.get("image"):
+            sp = _safe_under(e["image"], PORTS_DIR)
+            if sp:
+                still_used.add(os.path.realpath(sp))
+    for img in ([gl_img] if gl_img else []):
+        sp = _safe_under(img, PORTS_DIR) if img else None
+        if sp and os.path.realpath(sp) not in still_used:
+            rm_file(sp)
+
+    if meta:
+        man.pop(stem, None)
+        _manifest_save(PORTS_MANIFEST, man)
+    if errors and not removed:
+        return _json({"ok": False, "error": "删除失败：%s" % errors[0]}, 500)
+    return _json({"ok": True, "removed": stem, "files": removed})
+
+
+def _port_icon(q):
+    stem = _q1(q, "name").strip()
+    if not stem or "/" in stem or "\\" in stem or stem.startswith(".") or ".." in stem:
+        return 404, "image/png", b""
+    p = _port_icon_path(stem)
+    if not p:
+        return 404, "image/png", b""
+    try:
+        if os.path.getsize(p) > (8 << 20):
+            return 404, "image/png", b""
+        with open(p, "rb") as f:
+            b = f.read()
+    except OSError:
+        return 404, "image/png", b""
+    t = _img_type(b)
+    if not t:
+        return 404, "image/png", b""
+    return 200, t, b
+
+
+# ---- 导入入口：上传 ZIP → 解压（含多级嵌套 ZIP）→ 识别 → 安装 ----
+def import_upload(kind, name, zip_path):
+    """导入浏览器上传的压缩包：kind=app 导入本地应用，kind=ports 导入本地 Ports。"""
+    if kind not in ("app", "ports"):
+        return {"ok": False, "error": "未知的导入类型"}
+    if not zip_path or not os.path.isfile(zip_path):
+        return {"ok": False, "error": "上传内容为空"}
+    if not zipfile.is_zipfile(zip_path):
+        return {"ok": False, "error": "不是有效的 ZIP 压缩包"}
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    work = os.path.join(CACHE_DIR, "import", "%d-%d" % (os.getpid(), int(time.time() * 1000)))
+    raw = os.path.join(work, "raw")
+    os.makedirs(raw, exist_ok=True)
+    notes = []
+    budget = _ImportBudget()
+    try:
+        if not _extract_zip_safe(zip_path, raw, budget, notes):
+            if notes and any("空间不足" in n or "上限" in n for n in notes):
+                return {"ok": False, "error": notes[-1]}
+            return {"ok": False, "error": "压缩包无法解压，或里面没有任何文件"}
+        _expand_nested_zips(raw, budget, notes)
+        if kind == "app":
+            items = _install_apps_from_tree(raw, name or "", notes)
+            what = "本地应用"
+        else:
+            items = _install_ports_from_tree(raw, notes)
+            what = "Ports 游戏"
+        if not items:
+            hint = ("压缩包里没有找到可导入的本地应用（需要含启动脚本 .sh，或 VERSION / app.json 的应用目录；支持多级目录与嵌套 ZIP）"
+                    if kind == "app" else
+                    "压缩包里没有找到可导入的 Ports 游戏（需要 .sh 启动脚本，例如 Game.sh + Game/ 或 roms/ports/ 结构；支持多级目录与嵌套 ZIP）")
+            return {"ok": False, "error": hint, "notes": notes}
+        ok_n = sum(1 for x in items if x.get("ok"))
+        fail_n = len(items) - ok_n
+        return {"ok": ok_n > 0, "kind": kind, "items": items, "imported": ok_n, "failed": fail_n,
+                "notes": notes,
+                "error": ("" if ok_n else (items[0].get("error") if items else "导入失败"))}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------- 后台任务（安装 / 更新 / 卸载 / 刷新） ----------
@@ -874,7 +2122,7 @@ def _curl_download(url, dest, total, source, timeout=1800, cancel_evt=None):
     except OSError:
         pass
     cmd = ["curl", "-fSL", "--connect-timeout", "6", "--speed-time", "25", "--speed-limit", "2048",
-           "--max-time", str(timeout), "-A", "CananaFileManager/1.0.10", "-o", tmp, url]
+           "--max-time", str(timeout), "-A", "CananaFileManager/1.0.12", "-o", tmp, url]
     kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "posix":
         kw["start_new_session"] = True
@@ -1048,7 +2296,19 @@ def _job_worker_main(action, cmd, ident="", cancel_evt=None):
     dl_t0 = 0.0
     if action == "refresh":
         old_latest = _snapshot_latest()
-        _job_add_step("info", "正在连接 GitHub 检查各应用版本…（网络慢时可能要等一两分钟）")
+        _job_add_step("info", "正在从国区 china-edition 拉取商店目录（镜像加速）…")
+        ok_cat, cat_src = _ensure_cn_catalog(background=False)
+        if ok_cat:
+            _job_add_step("info", "国区目录已就绪（%s，含中文汉化）" % cat_src)
+        else:
+            _job_add_step("warn", "在线目录暂不可用，已使用随包国区目录副本")
+        _job_add_step("info", "正在检查各应用最新版本（并行加速）…")
+        api_tpl, rel_ok, rel_total = _fetch_release_cache(timeout=8)
+        if api_tpl and rel_ok:
+            extra_env = {"RNDS_STORE_API": api_tpl}
+            _job_add_step("info", "已缓存 %d/%d 个仓库的版本信息，本地快速比对" % (rel_ok, rel_total))
+        else:
+            _job_add_step("warn", "部分仓库版本信息不可用，保留原有缓存")
     elif action in ("install", "update") and ident:
         app = _catalog_map().get(ident) or {}
         have, expect = "", 0
@@ -1187,7 +2447,6 @@ def _job_worker_main(action, cmd, ident="", cancel_evt=None):
     if action == "refresh":
         if saw_ok and rc == 0:
             kept = _restore_latest(old_latest)
-            _refresh_zh()
             if kept:
                 _job_add_step("info", "已保留 %d 个应用的本地缓存版本（这次没能连上 GitHub 检查它们）" % kept)
             _job_finish("done", "商店目录已刷新")
@@ -1346,6 +2605,10 @@ def _local_remove(q):
         shutil.rmtree(target)
     except OSError as e:
         return _json({"ok": False, "error": "删除失败：%s" % e}, 500)
+    man = _apps_manifest()
+    if d in man:
+        man.pop(d, None)
+        _manifest_save(APPS_MANIFEST, man)
     return _json({"ok": True, "removed": d, "tiles": sorted(removed_tiles)})
 
 
@@ -1407,23 +2670,20 @@ def api_list():
     cli = _find_cli()
     cmap = _catalog_map()
     apps, descs, notes, stamp, err = _cli_list()
-    translations = _store_zh()
     out_apps = []
     if apps is not None:
         for a in apps:
             c = cmap.get(a["id"], {})
-            zh = translations.get(a["id"], {})
             req = c.get("requires") or {}
             size = a.get("size") or 0
             out_apps.append({
                 "id": a["id"], "name": a["name"], "kind": a.get("kind", "app"),
-                "developer": a.get("developer", ""), "genre": zh.get("genre") or a.get("genre", ""),
+                "developer": a.get("developer", ""), "genre": a.get("genre", ""),
                 "players": a.get("players", ""),
                 "have": a.get("have", ""), "new": a.get("new", ""),
                 "state": a.get("state", ""), "state_zh": _state_zh(a),
                 "size": size, "size_text": _human(size),
-                "summary": zh.get("summary") or a.get("summary") or c.get("summary", ""),
-                "desc": zh.get("description") or descs.get(a["id"]) or c.get("description", ""),
+                "summary": a.get("summary", ""), "desc": descs.get(a["id"], c.get("description", "")),
                 "notes": notes.get(a["id"], ""), "accent": a.get("accent", ""),
                 "builtin": bool(c.get("builtin")),
                 "devices": c.get("devices") or [],
@@ -1433,12 +2693,14 @@ def api_list():
                         + "&v=" + urllib.parse.quote(a.get("have") or a.get("new") or "", safe=""),
             })
     extras = _extras(set(cmap.keys()) | {a["id"] for a in (apps or [])})
+    ports = _ports_list()
     inst = sum(1 for a in out_apps if a["have"])
     upd = sum(1 for a in out_apps if a["state"] == "update")
     res = {
         "ok": True, "cli": bool(cli), "cli_error": err, "catalog_time": stamp,
-        "apps": out_apps, "extras": extras,
-        "counts": {"online": len(out_apps), "installed": inst, "updates": upd, "extras": len(extras)},
+        "apps": out_apps, "extras": extras, "ports": ports,
+        "counts": {"online": len(out_apps), "installed": inst, "updates": upd, "extras": len(extras),
+                   "ports": len(ports)},
         "job": _job_snapshot(),
     }
     if not cli:
@@ -1449,6 +2711,10 @@ def api_list():
 def api(path, q):
     """返回 (code, content_type, body) 或 None。"""
     try:
+        if path.startswith("/api/store/"):
+            # 按需准备国区工作副本（只读本地，毫秒级）；刷新按钮会再走在线镜像更新
+            if not os.path.isfile(CN_WORK_CATALOG):
+                _ensure_cn_catalog(background=True)
         if path == "/api/store/list":
             return api_list()
         if path == "/api/store/icon":
@@ -1463,6 +2729,10 @@ def api(path, q):
             return _cancel_job()
         if path == "/api/store/local_remove":
             return _local_remove(q)
+        if path == "/api/store/port_icon":
+            return _port_icon(q)
+        if path == "/api/store/port_remove":
+            return _port_remove(q)
     except Exception as e:
         return _json({"ok": False, "error": str(e)}, 500)
     return None
@@ -1612,6 +2882,21 @@ html.dark header .wk.onwarn{background:#4a3a0f;border-color:#6b5416;color:#ffe9b
 .jfoot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px}
 .jacts{display:flex;align-items:center;gap:8px;margin-left:auto}
 .jelap{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.impcard{padding:11px 13px}
+.imphead{font-size:13px;font-weight:600;margin-bottom:6px}
+.impbar{height:7px;border-radius:99px;background:rgba(128,128,128,.22);overflow:hidden;margin:4px 0 7px;position:relative}
+.impbar>i{display:block;height:100%;width:0;background:#3b82f6;border-radius:99px;transition:width .18s linear}
+.impbar.busy>i{background-image:linear-gradient(45deg,rgba(255,255,255,.32) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.32) 50%,rgba(255,255,255,.32) 75%,transparent 75%,transparent);background-size:18px 18px;animation:impstripes .6s linear infinite}
+@keyframes impstripes{from{background-position:0 0}to{background-position:18px 0}}
+.impmsg{font-size:12px;color:var(--muted);line-height:1.6;word-break:break-all}
+.improw{display:flex;align-items:flex-start;gap:6px;font-size:12.5px;line-height:1.7;padding:2px 0;word-break:break-word}
+.improw .impi{flex:none;width:14px;text-align:center}
+.improw.ok{color:var(--ok)}
+.improw.bad{color:var(--bad)}
+.improw.dim{color:var(--muted);font-size:12px}
+.improw .impd{color:var(--muted);font-size:11.5px;margin-left:4px;word-break:break-all}
+.hero .impbtns{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.inline-acts{display:inline-flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}
 @media (max-width:700px){
  header{position:sticky;top:0;z-index:60;padding:8px 12px;gap:8px}
  header h1{font-size:14.5px}
@@ -1628,25 +2913,32 @@ html.dark header .wk.onwarn{background:#4a3a0f;border-color:#6b5416;color:#ffe9b
 <a class="root" href="@@LIB@@">🎮 游戏管理</a>
 <span class="libtag">🛒 商店管理</span>
 <a class="root" href="@@THEME@@" title="主题管理">🎨 主题管理</a>
+
 <span class="sp"></span>
-<button id="wk" class="wk" onclick="awakeToggle()" title="掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉">☕ 防休眠：关</button>
+<button id="wk" class="wk" onclick="awakeToggle()" title="掌机与网页联动的防休眠开关：可选 10 / 20 / 30 分钟或 不限时倒计时">☕ 防休眠：关</button>
 <button id="th" class="wk" onclick="themeToggle()" title="深色 / 浅色主题切换">🌙 深色</button>
 </header>
 <main>
 <div class="card hero">
  <div>
   <h2>🛒 商店管理</h2>
-  <div class="hint">管理掌机上的商店应用；在线目录来自 BananaLinux 仓库 <a href="https://github.com/zjz1012/BananaLinux/tree/china-edition" target="_blank" rel="noopener">zjz1012/BananaLinux · china-edition</a> 的商店应用目录。安装包优先走 GitHub 镜像（gh-proxy.com → ghfast.top），不通再走直连，下载时实时显示进度与速度；校验与安装交给掌机自带的商店管理器完成。</div>
+  <div class="hint">管理掌机上的商店应用；在线目录<b>固定</b>为 BananaLinux 仓库 <a href="https://github.com/zjz1012/BananaLinux/tree/china-edition" target="_blank" rel="noopener">zjz1012/BananaLinux · china-edition</a> 的国区商店目录（catalog.json），并自动叠加中文汉化（catalog.zh-CN.json），不受系统内置商店刷新影响。刷新走 GitHub 镜像加速（gh-proxy / jsDelivr / ghfast），几秒内完成；网络不通时用随应用发布的国区目录副本。安装包优先走 GitHub 镜像（gh-proxy.com → ghfast.top），不通再走直连；校验与安装交给掌机自带的商店管理器完成。「📥 导入本地应用」「🧩 导入 Ports」可导入 ZIP 压缩包：自动识别多级目录，支持压缩包里再套压缩包（最多 4 层）；应用放到 <code>/data/store/apps/</code> 并生成磁贴，Ports 放到 <code>/data/roms/ports/</code> 并自动识别图标，导入后在「📦 本地应用」「🎮 本地 Ports」里查看和卸载。</div>
   <div class="chips" id="statline"><span class="chip">正在读取…</span></div>
  </div>
- <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+ <div class="impbtns">
   <button id="btnRefresh" class="btn pri" onclick="doRefresh()">🔄 刷新商店目录</button>
+  <button id="btnImpApp" class="btn" onclick="$('impApp').click()" title="导入本地应用 ZIP（支持多级目录与嵌套 ZIP）">📥 导入本地应用</button>
+  <input id="impApp" type="file" accept=".zip,application/zip" multiple style="display:none" onchange="doImport('app',this)">
+  <button id="btnImpPorts" class="btn" onclick="$('impPorts').click()" title="导入 Ports 游戏 ZIP（支持多级目录与嵌套 ZIP）">🧩 导入 Ports</button>
+  <input id="impPorts" type="file" accept=".zip,application/zip" multiple style="display:none" onchange="doImport('ports',this)">
  </div>
 </div>
 <div id="banner" class="banner"></div>
+<div id="impRes"></div>
 <div class="tabs">
  <button id="tabOnline" class="tab on" onclick="setTab('online')">🌐 在线商店 <span class="n" id="cntOnline"></span></button>
  <button id="tabLocal" class="tab" onclick="setTab('local')">📦 本地应用 <span class="n" id="cntLocal"></span></button>
+ <button id="tabPorts" class="tab" onclick="setTab('ports')">🎮 本地 Ports <span class="n" id="cntPorts"></span></button>
 </div>
 <div id="onlinePane">
  <div class="toolbar">
@@ -1662,6 +2954,9 @@ html.dark header .wk.onwarn{background:#4a3a0f;border-color:#6b5416;color:#ffe9b
 </div>
 <div id="localPane" style="display:none">
  <div id="localList"></div>
+</div>
+<div id="portsPane" style="display:none">
+ <div id="portsList"></div>
 </div>
 </main>
 
@@ -1725,7 +3020,7 @@ function load(first){
  return jget('/api/store/list').then(function(r){
   if(!r.ok){ banner(r.error||'读取失败', true); return; }
   DATA=r; renderAll();
-  if(location.hash==='#local') setTab('local');
+  if(first){ if(location.hash==='#local') setTab('local'); else if(location.hash==='#ports') setTab('ports'); }
   if(r.cli_error) banner(r.cli_error, !r.cli);
   else if(!r.cli) banner('没有找到 BananaOS 商店管理器（rocknixds-store）：当前环境无法在线安装商店应用，只能查看与清理本地目录。', false);
   else if(!r.apps.length) banner('商店目录还是空的：点右上角「🔄 刷新商店目录」联网获取应用列表与最新版本。', false);
@@ -1739,7 +3034,7 @@ function banner(msg, isErr){
 }
 function hideBanner(){ if($('banner').className.indexOf('err')<0) $('banner').className='banner'; }
 
-function renderAll(){ renderStats(); renderOnline(); renderLocal(); }
+function renderAll(){ renderStats(); renderOnline(); renderLocal(); renderPorts(); }
 
 function renderStats(){
  if(!DATA) return;
@@ -1752,7 +3047,8 @@ function renderStats(){
  $('statline').innerHTML=html;
  $('cntOnline').textContent='('+(c.online||0)+')';
  $('cntLocal').textContent='('+((c.installed||0)+(c.extras||0))+')';
- $('btnRefresh').disabled=!!(JOB&&JOB.state==='running');
+ $('cntPorts').textContent='('+(c.ports||0)+')';
+ $('btnRefresh').disabled=!!(JOB&&JOB.state==='running')||IMP_BUSY;
 }
 
 function stateCls(st){
@@ -1836,7 +3132,7 @@ function localRowExtra(x){
  if(x.self) acts+='<button class="btn sm" disabled title="不能卸载正在运行的 CananaFileManager 自身">卸载</button>';
  else acts+='<button class="btn sm danger-ghost" onclick="askRemoveExtra(\''+e(x.id)+'\',event)">卸载</button>';
  return '<div class="lrow"><div class="icon sm"><img loading="lazy" src="'+e(ico)+'" alt="" onerror="this.parentNode.classList.add(\'noimg\');this.remove()"></div>'
-  +'<div class="lmain"><div class="lname">'+e(x.name)+'<span class="tag mute">本地目录</span>'+(x.self?'<span class="tag need">当前管理器</span>':'')+'</div><div class="lsub">'+sub+'</div></div>'
+  +'<div class="lmain"><div class="lname">'+e(x.name)+'<span class="tag mute">本地目录</span>'+(x.imported?'<span class="tag ok">本地导入</span>':'')+(x.self?'<span class="tag need">当前管理器</span>':'')+'</div><div class="lsub">'+sub+'</div></div>'
   +'<div class="lacts">'+acts+'</div></div>';
 }
 function renderLocal(){
@@ -1852,14 +3148,142 @@ function renderLocal(){
  if(!html) html='<div class="empty">还没有安装任何商店应用。去「🌐 在线商店」看看有什么可以装的吧。</div>';
  $('localList').innerHTML=html;
 }
+function portRow(p){
+ var ico=p.icon?('<img loading="lazy" src="'+e(p.icon)+'" alt="" onerror="this.parentNode.classList.add(\'noimg\');this.remove()">'):'';
+ var tags='';
+ if(p.imported) tags+='<span class="tag ok">本地导入</span>';
+ if(p.protected) tags+='<span class="tag mute" title="'+e(p.protected)+'">系统组件</span>';
+ var sub='<code>/data/roms/ports/'+e(p.stem)+'.sh</code>'+(p.size_text?' · '+e(p.size_text):'')+(p.desc?' · '+e(p.desc):'');
+ var acts='';
+ if(p.protected) acts+='<button class="btn sm" disabled title="'+e(p.protected)+'">卸载</button>';
+ else acts+='<button class="btn sm danger-ghost" onclick="askRemovePort(\''+e(p.stem)+'\',event)">卸载</button>';
+ return '<div class="lrow"><div class="icon sm'+(ico?'':' noimg')+'">'+ico+'</div>'
+  +'<div class="lmain"><div class="lname">'+e(p.name||p.stem)+tags+'</div><div class="lsub">'+sub+'</div></div>'
+  +'<div class="lacts">'+acts+'</div></div>';
+}
+function renderPorts(){
+ if(!DATA) return;
+ var list=DATA.ports||[];
+ if(!list.length){
+  $('portsList').innerHTML='<div class="empty">还没有本地 Ports 游戏。<br>点上方「🧩 导入 Ports」选择 Ports 压缩包（.zip，支持多级目录与嵌套 ZIP），导入后会自动放到 <code>/data/roms/ports/</code> 并生成图标，在掌机 Ports 栏显示。</div>';
+  return;
+ }
+ $('portsList').innerHTML='<div class="sec">本地 Ports（'+list.length+'） · 位于 /data/roms/ports，图标自动识别自 images/ 与同名图片</div><div class="lwrap">'+list.map(portRow).join('')+'</div>';
+}
+function askRemovePort(stem, ev){
+ if(ev) ev.stopPropagation();
+ ask('卸载 Ports 游戏', '<p>确定要卸载 Ports 游戏 <b>'+e(stem)+'</b> 吗？</p><p>会删除 <code>/data/roms/ports/'+e(stem)+'.sh</code>、同名文件夹 <code>/data/roms/ports/'+e(stem)+'/</code>、导入的图标与菜单条目，不留下残留文件。</p>',
+  '卸载', function(){
+   jget('/api/store/port_remove?name='+encodeURIComponent(stem)).then(function(r){
+    if(!r.ok){ toast(r.error||'卸载失败'); return; }
+    toast('已卸载 '+stem); setTab('ports'); load(false);
+   }).catch(function(err){ toast('卸载失败：'+err); });
+  });
+}
+
+/* ---------- 导入本地应用 / 导入 Ports（ZIP） ---------- */
+var IMP_BUSY=false;
+function setImpBusy(b){
+ IMP_BUSY=!!b;
+ ['btnImpApp','btnImpPorts'].forEach(function(id){var x=$(id); if(x) x.disabled=!!b;});
+ var r=$('btnRefresh'); if(r) r.disabled=!!b||!!(JOB&&JOB.state==='running');
+}
+function doImport(kind, inp){
+ var fs=[].slice.call(inp.files||[]); inp.value='';
+ if(!fs.length) return;
+ if(IMP_BUSY){ toast('正在导入，请稍候…'); return; }
+ if(JOB&&JOB.state==='running'){ toast('已有商店任务正在进行，请等它结束'); return; }
+ IMP_BUSY=true; setImpBusy(true);
+ var resEl=$('impRes');
+ resEl.innerHTML='<div class="card impcard"><div class="imphead">⏳ 正在导入'+(kind==='ports'?' Ports':'本地应用')+'…</div><div class="impbar" id="impBar"><i id="impBarFill"></i></div><div id="impProg" class="impmsg"></div></div>';
+ var all=[], chain=Promise.resolve(), n=fs.length;
+ fs.forEach(function(f, i){
+  chain=chain.then(function(){
+   setImpBar((i / n) * 100, false);
+   var pr=$('impProg'); if(pr) pr.textContent='第 '+(i+1)+'/'+n+' 个：'+f.name+' · 准备上传…';
+   return impOne(kind, f, function(pct, loaded, total, phase){
+    var pr=$('impProg'); if(!pr) return;
+    if(phase==='proc'){
+     setImpBar(((i + 0.94) / n) * 100, true);
+     pr.textContent='第 '+(i+1)+'/'+n+' 个：'+f.name+' · 已上传，解压识别中…';
+    } else {
+     setImpBar(((i + (pct / 100) * 0.9) / n) * 100, false);
+     pr.textContent='第 '+(i+1)+'/'+n+' 个：'+f.name+' · 上传 '+pct+'%'+(total ? '（'+fmtSize(loaded)+' / '+fmtSize(total)+'）' : '');
+    }
+   }).then(function(r){ setImpBar(((i + 1) / n) * 100, false); all.push({file:f.name, r:r}); });
+  });
+ });
+ chain.then(function(){
+  setImpBusy(false);
+  showImportResult(kind, all);
+  if(kind==='ports') setTab('ports'); else setTab('local');
+  load(false);
+ }).catch(function(err){ setImpBusy(false); toast('导入失败：'+err); });
+}
+function fmtSize(b){
+ if(b==null || isNaN(b)) return '';
+ if(b<1024) return Math.round(b)+' B';
+ var u=['KB','MB','GB'], i=-1;
+ do{ b/=1024; i++; }while(b>=1024 && i<u.length-1);
+ return b.toFixed(b>=10?1:2)+' '+u[i];
+}
+function setImpBar(pct, busy){
+ var fill=$('impBarFill'), bar=$('impBar');
+ if(fill) fill.style.width=Math.max(0,Math.min(100,pct))+'%';
+ if(bar) bar.className='impbar'+(busy?' busy':'');
+}
+function impOne(kind, file, onp){
+ return new Promise(function(resolve){
+  var xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/store/import?kind='+encodeURIComponent(kind)+'&name='+encodeURIComponent(file.name));
+  xhr.setRequestHeader('Content-Type','application/zip');
+  xhr.upload.onprogress=function(ev){ if(ev.lengthComputable) onp(Math.min(100, Math.round(ev.loaded*100/ev.total)), ev.loaded, ev.total, 'up'); };
+  xhr.upload.onload=function(){ onp(100, file.size||0, file.size||0, 'proc'); };
+  xhr.onload=function(){
+   var r=null; try{ r=JSON.parse(xhr.responseText); }catch(err){}
+   if(!r) r={ok:false, error:'服务器返回异常（HTTP '+xhr.status+'）'};
+   resolve(r);
+  };
+  xhr.onerror=function(){ resolve({ok:false, error:'上传中断或网络错误'}); };
+  xhr.send(file);
+ });
+}
+function showImportResult(kind, all){
+ var box=$('impRes'); if(!box) return;
+ var total=0, fail=0, html='';
+ all.forEach(function(x){
+  var r=x.r||{};
+  if(r.ok && r.items && r.items.length){
+   r.items.forEach(function(it){
+    if(it.ok){
+     total++;
+     html+='<div class="improw ok"><span class="impi">✓</span><span>'+e(it.name||it.id||it.stem||'')+'</span><span class="impd">'+e(it.kind==='ports'?('/data/roms/ports/'+(it.stem||'')+'.sh'):('/data/store/apps/'+(it.id||'')+(it.version?' · v'+it.version:'')))+(it.action==='updated'?' · 已覆盖更新':'')+(it.kind==='ports'&&!it.icon?' · 未找到图标':'')+'</span></div>';
+    } else {
+     fail++;
+     html+='<div class="improw bad"><span class="impi">✕</span><span>'+e(it.name||it.id||it.stem||x.file)+'</span><span class="impd">'+e(it.error||'导入失败')+'</span></div>';
+    }
+   });
+  } else {
+   fail++;
+   html+='<div class="improw bad"><span class="impi">✕</span><span>'+e(x.file)+'</span><span class="impd">'+e(r.error||'导入失败')+'</span></div>';
+  }
+  (r.notes||[]).forEach(function(n){ html+='<div class="improw dim"><span class="impi">•</span><span>'+e(n)+'</span></div>'; });
+ });
+ var head=total?('✅ 导入完成：成功 '+total+' 个'+(fail?('，失败 '+fail+' 个'):'')):('⚠ 未能导入'+(fail?('（'+fail+' 个失败）'):''));
+ html='<div class="card impcard"><div class="imphead">'+head+'</div>'+html+'<div style="text-align:right;margin-top:8px"><button class="btn sm" onclick="$(\'impRes\').innerHTML=\'\'">关闭</button></div></div>';
+ box.innerHTML=html;
+ toast(total?('成功导入 '+total+' 个'+(kind==='ports'?' Ports':'本地应用')):(fail?'导入失败，请查看原因':'没有可导入的内容'));
+}
 
 /* ---------- 选项卡与筛选 ---------- */
 function setTab(t){
  TAB=t;
  $('tabOnline').className='tab'+(t==='online'?' on':'');
  $('tabLocal').className='tab'+(t==='local'?' on':'');
+ $('tabPorts').className='tab'+(t==='ports'?' on':'');
  $('onlinePane').style.display=t==='online'?'':'none';
  $('localPane').style.display=t==='local'?'':'none';
+ $('portsPane').style.display=t==='ports'?'':'none';
 }
 function setFilter(f){
  FILTER=f;
@@ -2083,79 +3507,176 @@ function cancelJob(){
 }
 
 
-/* ---------- 防休眠：掌机端保持唤醒（合盖不断连）+ 这台设备 Wake Lock；10 分钟没有上传 / 文件操作自动关 ---------- */
-const AWKEY='bfm_awake',AW_IDLE=10*60*1000;
-let AW={on:false,lock:null,host:false,last:0};
+/* ---------- 防休眠：掌机端与网页端共享开关 + 倒计时选项（10 / 20 / 30 分钟 / 不限时） ---------- */
+const AWKEY='bfm_awake',AWLKEY='bfm_awake_limit';
+const AW_OPTS=[[600,'10 分钟'],[1200,'20 分钟'],[1800,'30 分钟'],[0,'不限时']];
+let AW={on:false,lock:null,host:false,limit:600,until:0,remaining:0,by:'',reason:'',syncAt:0,touchSent:0,why:'',synced:false};
+let AW_TIMER=null;
+function awMsg(t){try{if(typeof st==='function')st(t);else if(typeof toast==='function')toast(t)}catch(e){}}
+function awLabel(lim){for(let i=0;i<AW_OPTS.length;i++)if(AW_OPTS[i][0]===lim)return AW_OPTS[i][1];return '10 分钟'}
+function awLeft(){
+ if(!AW.on)return 0;
+ if(AW.limit===0)return -1;
+ let sec=AW.remaining-Math.floor((Date.now()-AW.syncAt)/1000);
+ return sec>0?sec:0;
+}
+function awmmss(sec){sec=Math.max(0,sec|0);let m=Math.floor(sec/60),s=sec%60;return (m<10?'0':'')+m+':'+(s<10?'0':'')+s}
+function awTitle(){
+ let base='掌机与网页联动的防休眠：';
+ if(!AW.on)return base+'点击选择倒计时开启（10 / 20 / 30 分钟 / 不限时）';
+ let s=base+'已开启（'+awLabel()+'）';
+ if(AW.limit>0)s+='，剩余 '+awmmss(awLeft())+'；无操作或传输自动关闭';
+ else s+='，不限时（需要手动关闭）';
+ if(!AW.lock&&AW.why==='noapi')s+='；当前 http 明文地址浏览器不允许阻止本机息屏（换 https 可生效）';
+ else if(!AW.lock&&AW.why==='denied')s+='；浏览器拒绝了本机 Wake Lock';
+ return s;
+}
 function renderAwake(){
  let b=document.getElementById('wk');if(!b)return;
- b.textContent=AW.on?(AW.lock?'☕ 防休眠：开':(AW.host?'☕ 防休眠：开（掌机）':'☕ 防休眠：开（受限）')):'☕ 防休眠：关';
+ let txt='☕ 防休眠：关';
+ if(AW.on){
+  txt='☕ 防休眠 '+(AW.limit===0?'不限时':awmmss(awLeft()));
+  if(!AW.lock&&!AW.host)txt+='（受限）';
+ }
+ b.textContent=txt;
  b.classList.remove('on');b.classList.remove('onwarn');
  if(AW.on)b.classList.add((AW.lock||AW.host)?'on':'onwarn');
- b.title=!AW.on
-  ?'掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉'
-  :(AW.host&&AW.lock?'掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏；10 分钟没有上传或文件操作会自动关掉'
-   :AW.host?'掌机已保持唤醒（合盖不断连）；这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https 打开可同时生效；10 分钟没有上传或文件操作会自动关掉'
-   :AW.lock?'正在阻止这台设备休眠；10 分钟没有上传或文件操作会自动关掉'
-   :'开关是开的，但还没能保持唤醒：换 https 打开，或确认掌机服务支持主机端防休眠');
+ b.title=awTitle();
 }
-function touchAct(){AW.last=Date.now()}
-function awakeHost(on){
- fetch('/api/awake?on='+(on?1:0),{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-  if(on&&!AW.on)return;
-  AW.host=!!(j&&j.ok&&j.host);renderAwake();
- }).catch(function(){if(!on){AW.host=false;renderAwake()}});
-}
-function awakeHold(){
- if(!AW.on)return;
- awakeHost(true);
- if(!(navigator.wakeLock&&navigator.wakeLock.request)){
-  AW.lock=null;renderAwake();
-  toast('防休眠已打开：掌机会保持唤醒，合盖也不断连（这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https 可同时生效）');
-  return;
+function awApply(j){
+ if(!j||!j.ok)return;
+ let first=!AW.synced;
+ let was=AW.on,waslim=AW.limit;
+ AW.synced=true;
+ AW.on=!!j.on;AW.host=!!j.host;
+ let lim=j.limit;
+ if(AW_OPTS.some(function(x){return x[0]===lim}))AW.limit=lim;
+ AW.until=j.until||0;AW.remaining=(j.remaining===undefined?0:j.remaining);AW.by=j.by||'';AW.reason=j.reason||'';
+ AW.syncAt=Date.now();
+ renderAwake();
+ if(first){if(AW.on)awHoldLock();return}
+ if(was&&!AW.on){
+  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
+  let why;
+  if(AW.reason==='idle')why='倒计时结束（'+awLabel(waslim)+'）';
+  else if(AW.by==='menu')why='掌机端关闭';
+  else if(AW.by==='web')why='网页端关闭';
+  else why='已关闭';
+  awMsg('防休眠已关闭（'+why+'）');
+ } else if(!was&&AW.on){
+  awHoldLock();
+  awMsg('防休眠已开启（已与掌机联动，'+awLabel()+'）');
+ } else if(was&&AW.on&&waslim!==AW.limit){
+  awMsg('防休眠倒计时改为 '+awLabel());
  }
+}
+function awPoll(){
+ if(document.hidden)return;
+ fetch('/api/awake',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awHoldLock(){
+ if(!AW.on)return;
+ if(!(navigator.wakeLock&&navigator.wakeLock.request)){
+  AW.lock=null;AW.why='noapi';renderAwake();return;
+ }
+ if(AW.lock)return;
  navigator.wakeLock.request('screen').then(function(l){
-  AW.lock=l;renderAwake();
-  toast('防休眠已打开：掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏（10 分钟没有上传或文件操作会自动关）');
+  AW.lock=l;AW.why='';renderAwake();
   l.addEventListener('release',function(){
    AW.lock=null;renderAwake();
-   if(AW.on&&document.visibilityState==='visible')setTimeout(awakeHold,600)});
+   if(AW.on&&document.visibilityState==='visible')setTimeout(awHoldLock,600);
+  });
  }).catch(function(e){
-  AW.lock=null;renderAwake();
-  toast('浏览器拒绝了这台设备的 Wake Lock：'+((e&&e.message)||e)+'（掌机端防休眠不受影响）');
+  AW.lock=null;AW.why='denied';renderAwake();
  });
- renderAwake();
+}
+function touchAct(){
+ if(!AW.on||AW.limit===0)return;
+ let now=Date.now();
+ if(now-AW.touchSent<5000){
+  if(AW.touchTimer)return;
+  AW.touchTimer=setTimeout(function(){AW.touchTimer=null;if(AW.on&&AW.limit>0)touchAct()},5200-(now-AW.touchSent)+10);
+  return;
+ }
+ AW.touchTimer=null;AW.touchSent=now;
+ AW.remaining=AW.limit;AW.syncAt=now;
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(AW.limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awCloseChoose(){
+ let d=document.getElementById('awChoose');if(d&&d.parentNode)d.parentNode.removeChild(d);
+}
+function awChooser(){
+ awCloseChoose();
+ let dark=document.documentElement.classList.contains('dark');
+ let d=document.createElement('div');d.id='awChoose';
+ d.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px';
+ let box=document.createElement('div');
+ box.style.cssText='background:'+(dark?'#1a212a':'#fff')+';color:'+(dark?'#e6edf5':'#222')+';border:1px solid '+(dark?'#33404e':'#e2e8ef')+';border-radius:14px;padding:16px 18px;max-width:340px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.4);font:14px -apple-system,system-ui,"Segoe UI",sans-serif';
+ let h=document.createElement('div');h.textContent='☕ 防休眠倒计时';h.style.cssText='font-weight:700;font-size:15px;margin-bottom:6px';box.appendChild(h);
+ let tip=document.createElement('div');tip.textContent=AW.on?'当前已开启，可改倒计时或关闭（与掌机端联动）：':'选择自动关闭的倒计时（开启后与掌机端联动）：';tip.style.cssText='font-size:12.5px;opacity:.75;margin-bottom:10px';box.appendChild(tip);
+ let row=document.createElement('div');row.style.cssText='display:flex;gap:8px;flex-wrap:wrap';
+ AW_OPTS.forEach(function(o){
+  let b=document.createElement('button');b.type='button';b.textContent=o[1];
+  let sel=(AW.on&&o[0]===AW.limit);
+  b.style.cssText='flex:1 1 45%;min-height:44px;border-radius:9px;border:1px solid '+(sel?'#3a7bd5':(dark?'#33404e':'#cfd8e3'))+';background:'+(sel?'#3a7bd5':(dark?'#232c37':'#f4f7fb'))+';color:'+(sel?'#fff':'inherit')+';font-size:14px;cursor:pointer';
+  b.onclick=function(){awCloseChoose();awakeStart(o[0]);};
+  row.appendChild(b);
+ });
+ box.appendChild(row);
+ let foot=document.createElement('div');foot.style.cssText='display:flex;justify-content:flex-end;gap:8px;margin-top:12px';
+ if(AW.on){
+  let off=document.createElement('button');off.type='button';off.textContent='关闭防休眠';
+  off.style.cssText='min-height:38px;padding:0 14px;border-radius:9px;border:1px solid '+(dark?'#7a3a45':'#e2a3ad')+';background:'+(dark?'#3a2026':'#fdeff1')+';color:'+(dark?'#ffb3bf':'#b3243a')+';cursor:pointer';
+  off.onclick=function(){awCloseChoose();awakeOff('手动关闭');};
+  foot.appendChild(off);
+ }
+ let c=document.createElement('button');c.type='button';c.textContent='取消';
+ c.style.cssText='min-height:38px;padding:0 16px;border-radius:9px;border:1px solid '+(dark?'#33404e':'#cfd8e3')+';background:transparent;color:inherit;cursor:pointer';
+ c.onclick=awCloseChoose;foot.appendChild(c);box.appendChild(foot);
+ d.appendChild(box);
+ d.addEventListener('click',function(e){if(e.target===d)awCloseChoose()});
+ document.body.appendChild(d);
+}
+function awakeStart(limit){
+ if(!AW_OPTS.some(function(x){return x[0]===limit}))limit=600;
+ AW.limit=limit;AW.on=true;AW.by='web';AW.reason='';AW.synced=true;
+ AW.remaining=(limit===0?-1:limit);AW.syncAt=Date.now();
+ try{localStorage.setItem(AWKEY,'1');localStorage.setItem(AWLKEY,String(limit))}catch(e){}
+ renderAwake();awHoldLock();
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+  awApply(j);
+  awMsg('防休眠已开启：'+awLabel(limit)+(limit===0?'（不限时，需手动关闭）':'（无操作或传输自动关闭，与掌机联动）'));
+ }).catch(function(){awMsg('防休眠已开启，但同步掌机失败，请检查连接')});
 }
 function awakeOff(why){
  let was=AW.on;
- AW.on=false;AW.host=false;
+ AW.on=false;AW.host=false;AW.remaining=0;AW.by='web';
  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
  try{localStorage.setItem(AWKEY,'0')}catch(e){}
- fetch('/api/awake?on=0',{cache:'no-store'}).catch(function(){});
+ fetch('/api/awake?on=0',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
  renderAwake();
- if(was&&why)toast('防休眠已关闭（'+why+'）');
+ if(was&&why)awMsg('防休眠已关闭（'+why+'）');
 }
-function awakeToggle(){
- if(AW.on){awakeOff('手动关闭');return}
- AW.on=true;AW.last=Date.now();
- try{localStorage.setItem(AWKEY,'1')}catch(e){}
- awakeHold();
+function awakeToggle(){awChooser()}
+function awInit(){
+ try{let s=parseInt(localStorage.getItem(AWLKEY)||'600',10);if(AW_OPTS.some(function(x){return x[0]===s}))AW.limit=s}catch(e){}
+ renderAwake();
+ awPoll();
+ if(AW_TIMER)clearInterval(AW_TIMER);
+ AW_TIMER=setInterval(function(){if(document.visibilityState==='visible')awPoll()},3000);
+ setInterval(renderAwake,500);
+ document.addEventListener('click',function(){touchAct()},true);
+ document.addEventListener('keydown',function(){touchAct()},true);
+ document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='visible'){awPoll();if(AW.on)awHoldLock()}
+ });
 }
-setInterval(function(){
- if(!AW.on)return;
- if(Date.now()-AW.last>AW_IDLE){awakeOff('10 分钟没有上传或文件操作');return}
- awakeHost(true);
-},20000);
-document.addEventListener('click',function(){touchAct()},true);
-document.addEventListener('keydown',function(){touchAct()},true);
-document.addEventListener('visibilitychange',function(){
- if(document.visibilityState==='visible'&&AW.on){awakeHost(true);if(!AW.lock)awakeHold()}});
+
 
 /* ---------- 启动 ---------- */
 load(true);
 
-AW.last=Date.now();
-if(localStorage.getItem(AWKEY)==='1'){AW.on=true;awakeHold()}
-renderAwake();
+awInit();
 </script>
 </body></html>
 """
@@ -2167,4 +3688,5 @@ def render_store(root_key=None, roots=None):
     return (STORE_TPL
             .replace("@@HOME@@", "/?root=" + q)
             .replace("@@LIB@@", "/library?root=" + q)
-            .replace("@@THEME@@", "/themes?root=" + q))
+            .replace("@@THEME@@", "/themes?root=" + q)
+            .replace("@@MEDIA@@", "/media?root=" + q))

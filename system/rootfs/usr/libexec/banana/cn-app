@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -130,7 +131,7 @@ def managed_tile(app, script):
 def filemanager(change):
     version = (read(CFM / "VERSION") or b"").strip()
     if version and (not re.fullmatch(rb"\d+(\.\d+)*", version)
-                    or tuple(map(int, version.split(b"."))) > (1, 0, 10)):
+                    or tuple(map(int, version.split(b"."))) > (1, 0, 26)):
         if not (CFM / "menu.py").is_file():
             raise ValueError("incomplete Store installation")
         return launcher("filemanager") if (CFM / "launch.sh").is_file() else old_file_tile()
@@ -569,7 +570,78 @@ def media(app, install):
             raise
 
 
+PC_TILE = b'#!/bin/sh\nexec /data/store/apps/bananos-pc98/launch.sh "$@"\n'
+
+
+def pc_state():
+    root = DATA / "store/apps/bananos-pc98"
+    tile = read(TILES / "BananOS-PC98.sh")
+    owner = read(CONF / ".cn-pc98")
+    version = read(root / "VERSION")
+    if root.is_symlink() or tile not in (None, PC_TILE):
+        return "external"
+    if not owner:
+        if tile or version is not None or any((root / f).exists() for f in ("launch.sh", "bin/kairo98")):
+            return "external"
+        return None
+    if version and version.strip() != owner.strip():
+        return "external"
+    return "managed"
+
+
+def pc98(install, change):
+    state = pc_state()
+    if state == "external":
+        raise ValueError("PC-98 belongs to another installer")
+    if not install and not state:
+        return
+    source = SHARE / "pc98"
+    root = DATA / "store/apps/bananos-pc98"
+    marker = CONF / ".cn-pc98"
+    version = (source / "VERSION").read_bytes().strip()
+    if not version or (state and read(marker) != version):
+        raise ValueError("unexpected PC-98 version")
+    for name in ("bin/kairo98", "launch.sh", "kairo98.conf", "kairo98-font.bmp", "merge-systems.py"):
+        if not (source / name).stat().st_size:
+            raise ValueError(name)
+    # Use the read-only bundled merger, keeping all file changes in one transaction.
+    merger = runpy.run_path(str(source / "merge-systems.py"))
+    config = CONF / "systems.conf"
+    original = read(config) or b""
+    lines = merger["merge"](original.decode().splitlines(True),
+                            "--install" if install else "--remove", merger["DEFAULT_RUN"])
+    for path in source.rglob("*"):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(source)
+        dst = root / rel
+        if any(p.is_symlink() for p in (dst, *dst.parents) if p == root or root in p.parents):
+            raise ValueError("symlink in PC-98 installation")
+        if str(rel) == "kairo98.conf" and (not install or dst.exists()):
+            continue
+        payload = path.read_bytes()
+        old = read(dst)
+        if old is not None and old != payload:
+            if install:
+                raise ValueError("preserve modified file: " + str(dst))
+            continue
+        mode = 0o755 if path.suffix == ".sh" or str(rel) == "bin/kairo98" else 0o644
+        change(dst, payload if install else None, mode)
+    if install:
+        (DATA / "roms/pc98").mkdir(parents=True, exist_ok=True)
+    updated = "".join(lines).encode()
+    if updated != original:
+        change(config, updated)
+    change(marker, version if install else None)
+    change(TILES / "BananOS-PC98.sh", PC_TILE if install else None, 0o755)
+    args = ["add", "BananOS-PC98.sh", "BananOS-PC98", "BananOS-PC98.png", "PC-98 双屏模拟器"]
+    subprocess.run([LIB / "cn-gamelist-sync", *(args if install else ["del", args[1]])], check=True)
+
+
 def status():
+    state = pc_state()
+    if state:
+        print("pc98", state)
     for app in MEDIA:
         state = media_state(app)
         if state:
@@ -631,6 +703,8 @@ def main(action, app=None):
     with transaction() as change:
         if app == "onscripter":
             ons(action == "add", change)
+        elif app == "pc98":
+            pc98(action == "add", change)
         elif app == "easyrpg":
             easyrpg(action == "add", change)
         else:

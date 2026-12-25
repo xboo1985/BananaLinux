@@ -36,7 +36,7 @@ mkdir -p "$APP/Logs"
 if [ ! -f "$CFG" ]; then
   run_bin config init --root "$ROOT" --data-dir "$APP" >/dev/null 2>&1 || true
 fi
-if ! grep -q 'url *= *"https\?://[^"]' "$CFG" 2>/dev/null; then
+if ! grep -E '^[[:space:]]*url[[:space:]]*=[[:space:]]*"https?://[^"]' "$CFG" 2>/dev/null | grep -Fqv '"https://nas.example.com/dav"'; then
   write_result unconfigured "请在电脑上编辑 /data/linksave/Config/config.toml"
   exit 3
 fi

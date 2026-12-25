@@ -1,0 +1,97 @@
+{
+  "qmunana": {
+    "summary": "RG DS Plus 双屏 QQ 音乐客户端，支持浏览曲库、离线下载和同步歌词。",
+    "description": "适用于 RG DS Plus 的非官方 QQ 音乐客户端。上屏显示专辑封面、逐字歌词和当前播放来源，下屏可切换每日推荐、喜欢、歌单和热歌榜，管理播放队列、音量和亮度。用 QQ 扫码登录即可同步收藏和歌单。曲库页面缓存五分钟并在后台刷新。支持离线下载、音质选择、定时关闭、单曲歌词偏移和翻译开关，再次打开会恢复音源、歌曲和播放位置。通过 libmpv 播放音频，不附带音乐，访问 QQ 音乐服务需要联网。",
+    "genre": "影音与媒体"
+  },
+  "ereaderds": {
+    "summary": "把掌机侧过来，像翻书一样双屏阅读 EPUB、文本和 CBZ 漫画。",
+    "description": "将掌机横过来，每屏显示一页。支持 EPUB、纯文本和 CBZ 漫画，可添加书签、标注、查词，更换主题和字体，并与 KOReader 同步。可从 Standard Ebooks、Project Gutenberg 等书库获取图书，也能通过 Wi-Fi 从手机或电脑传书。书籍放在卡上 roms/ebook，卸载后保留图书、设置和阅读进度。由 casualducko 为 RG DS Plus 制作，支持应用内更新。",
+    "genre": "阅读"
+  },
+  "gbads": {
+    "summary": "双屏 GBA 模拟器，上屏玩游戏，下屏可为部分游戏显示专属地图。",
+    "description": "基于 mGBA 的双屏模拟器。上屏运行游戏，下屏为 37 款游戏实时展示地图、比赛信息或单位情报，包括恶魔城、密特罗德、塞尔达传说和黄金太阳等。自动扫描 roms/gba，默认仅列出支持双屏的游戏。在 store/apps/gbads/gba-ds.cfg 设置 show_all = 1 可显示其余单屏游戏。按 HOME 或点击下屏可存取即时存档、倒带、使用金手指、调整显示或退出。自 1.4.10 起与系统共用 saves/gba 下的 .srm 存档，即时存档和设置单独保存在 store/apps/gbads，卸载后保留。若在设置中接管系统 GBA 列表，未适配游戏将通过 RetroArch 单屏运行，需要系统副屏功能时请保持关闭。由 kyannon 开发，采用 GPL-3.0。",
+    "genre": "模拟器"
+  },
+  "bananaplayer": {
+    "summary": "双屏影音与漫画播放器，上屏看视频、照片和漫画，下屏触控播放，也能听音乐。",
+    "description": "上屏播放视频，下屏可触控或按键操作。支持 MP4、MKV 等格式、字幕、音轨、章节和断点续播。音乐文件夹可作为专辑播放，提供封面、20 种可视化效果和十段均衡器。照片支持手势缩放和平移，安装可选扩展后可双屏阅读漫画。可通过 Wi-Fi 播放电脑或 NAS 上的文件，也可从网页上传、创建播放列表和遥控播放。媒体文件可放在卡上任意位置。多数 1080p 视频可流畅播放，高码率或 HEVC 视频可能卡顿。卸载后保留 home/.config/banana-player 中的设置和进度。",
+    "genre": "影音与媒体"
+  },
+  "pixelado-party": {
+    "summary": "同一 Wi-Fi 下，2 至 4 台掌机可加入同一房间，联机玩 DS 和 GBA 游戏。",
+    "description": "同一 Wi-Fi 下可由一台掌机创建房间，另外一至三台加入。每台掌机运行自己的游戏副本，读取 roms/nds 和 roms/gba，使用独立联机核心，不改动系统模拟器设置。支持部分宝可梦和高级战争等 GBA 游戏联机。DS 下载游戏功能仍在测试，需要将自己的 DS BIOS 和固件放入 bios。游戏库提供封面、收藏、最近游玩和时长统计，界面支持英语和西班牙语。卸载后保留 pixelado-party 中的个人资料、房间和日志。应用免费但未开源，模拟核心采用 GPL-3.0。",
+    "genre": "多人联机"
+  },
+  "bananakana": {
+    "summary": "学习日语平假名和片假名，上屏看课程、做练习，下屏用触控笔描写。",
+    "description": "平假名和片假名各 15 个阶段，通过记忆提示、笔顺动画和描红学习。可练习读音、词义、罗马字输入、假名键盘和逐笔书写。按 1 至 90 天间隔安排复习，提供易混假名训练、60 秒挑战、12 个词包、每日目标和成就。上屏出题，下屏作答，也可全程使用按键。适配 RG DS 和 RG DS Plus。进度保存在 home/.config/banana-kana，更新或卸载后保留备份。",
+    "genre": "教育学习"
+  },
+  "easycast": {
+    "summary": "专为 RG DS Plus 优化的 Dreamcast 模拟器，基于 Flycast，使用 Vulkan 渲染。",
+    "description": "基于 Flycast，针对 RG DS Plus 优化。将游戏放入 roms/dreamcast，可选 BIOS 放入 bios/dc。可选择上屏或下屏显示，另一屏关闭。按 Select 加上或下调节亮度。运行时临时使用自带的 Mali Vulkan 驱动，退出后恢复 Panfrost。系统更新更换内核后，可能需要等待匹配的新版本才能启动。0.3.0 起包含 RG DS 屏幕修复，作者尚未在该机型验证。卸载后保留 banana/easycast/userdata 中的设置和存档。",
+    "genre": "模拟器"
+  },
+  "easypsp": {
+    "summary": "适配 RG DS 和 RG DS Plus 的 PPSSPP 模拟器，预设按键，支持 Vulkan 渲染。",
+    "description": "为 RG DS 和 RG DS Plus 预设好按键的 PPSSPP。将游戏放入 roms/psp，可选择上屏或下屏游玩，另一屏关闭。按 Select 加 Menu 退出，按 Select 加上或下调节亮度。RG DS 的菜单适配 640×480 分辨率。运行时临时使用自带的 Mali Vulkan 驱动，退出后恢复 Panfrost。系统内核更新后，可能需要等待驱动适配。卸载后保留 banana/easypsp/userdata 中的存档和设置。",
+    "genre": "模拟器"
+  },
+  "peel3ds": {
+    "summary": "基于 Azahar 的双屏 3DS 模拟器，针对 RG DS Plus 优化了模拟核心和显卡驱动。",
+    "description": "基于 Azahar，使用针对 RG DS Plus 的 Mali-G52 调校的模拟核心和独立 Mesa 驱动。上屏浏览游戏，下屏触控启动或收藏，可为每个游戏设置分辨率、上屏适配和放大效果。将自己的已解密游戏或自制软件放在任一卡的 roms/3ds。不附带游戏或主机密钥。按 F 暂停并打开菜单，F 加 Start 返回游戏库。当前为预发布版，已在 RG DS Plus 测试，RG DS 支持仍属实验性质。存档、设置和着色器缓存保存在 peel，卸载后保留。",
+    "genre": "模拟器"
+  },
+  "dodakvarter": {
+    "summary": "以瑞典郊区的夜晚为舞台，在这款双屏 Roguelike 游戏中抵御一波波丧尸。",
+    "description": "在随机生成的瑞典小镇中抵御一波波丧尸，赚取克朗，清除路障，探索新街区，恢复供电并升级装备。每轮战利品都会变好，还有八位源自瑞典民间传说的首领。上屏显示战斗，下屏查看背包、生命值、弹药和地图。系统内置，卸载仅隐藏菜单入口，存档保留在 apps/dodakvarter，重新安装可恢复入口。",
+    "genre": "射击 / Roguelike"
+  },
+  "bank": {
+    "summary": "基于 PKHeX.Core 的宝可梦管理工具，支持寄存、交换、存档编辑和合法性检查。",
+    "description": "原名 Bank & Trade。支持第一至第五世代存档，可在游戏、寄存箱和队伍间转移宝可梦，仅在向更高世代转移时转换格式。可编辑宝可梦、训练家、背包和图鉴，创建或复制宝可梦，并使用 PKHeX 检查合法性。支持通过 Wi-Fi 在大厅或私人房间交换。请先关闭游戏再使用。卸载后保留 apps/bank 中的寄存数据、设置和存档备份。自 BananaOS 0.5.3 起通过商店下载。",
+    "genre": "实用工具"
+  },
+  "bshare": {
+    "summary": "通过 LocalSend，在同一 Wi-Fi 下与手机或电脑互传文件。",
+    "description": "在手机或电脑上打开 LocalSend，即可与同一 Wi-Fi 下的掌机互传文件。接收默认关闭，开启后每次传输均需确认。游戏可直接存入对应平台目录，其他文件默认放入 banana/received，也可另选位置。发送时在存储卡上勾选文件或文件夹，再选择目标设备。系统内置，卸载仅隐藏菜单入口，重新安装可恢复。",
+    "genre": "实用工具"
+  },
+  "pocketnative": {
+    "summary": "运行在电脑上为掌机重新编译的 3DS 游戏，为系统的 Nintendo 3DS 游戏栏提供支持。",
+    "description": "在 Windows 或 Linux 电脑上使用 github.com/whovian64/pocket-native 的工具包，按照 START_HERE 指南将自己的 3DS 游戏副本重新编译为掌机原生程序。把生成的 Pocket Native 文件夹完整复制到 roms/3ds，即可从 Nintendo 3DS 栏启动，支持双屏和下屏触控。首次启动需编译着色器，耗时较长。存档与设置保存在卡上的 Pocket Native 文件夹。系统内置，可从商店更新，不附带游戏。",
+    "genre": "模拟器"
+  },
+  "pokedaisy": {
+    "summary": "支持从 Game Boy 到 DS 的宝可梦游戏，游玩时可在另一屏查看队伍、图鉴和路线。",
+    "description": "支持 GB、GBC、GBA 和 DS 宝可梦游戏，游玩时可查看队伍属性、图鉴、当前位置可捕捉的宝可梦及对战属性克制。自动扫描 roms 下的 gb、gbc、gba、nds 目录以及 /data/apps/pokedaisy/roms。按 Menu 打开菜单并退出。应用独立保存游戏进度、即时存档和设置，位于 /data/apps/pokedaisy，卸载后保留。若要延续其他模拟器的进度，请复制相应的 .sav 存档。系统内置版本可在上屏游玩、下屏查看助手。",
+    "genre": "模拟器"
+  },
+  "portmaster": {
+    "summary": "在移植游戏栏下载并运行适配掌机的 PC 游戏和自制游戏移植版。",
+    "description": "从 portmaster.games 下载适配掌机的 PC 游戏移植版和自制游戏，在移植游戏栏启动。许多游戏免费，部分需要自行提供已拥有的游戏文件。PortMaster 和移植游戏均安装在 roms/ports。卸载后保留游戏和 PortMaster/libs 中的运行库，游戏启动仍需要 PortMaster 目录，重新安装后可继续使用。支持应用内更新。",
+    "genre": "实用工具"
+  },
+  "bilinana": {
+    "summary": "双屏哔哩哔哩客户端，上屏播放视频，下屏触控操作、查看评论。",
+    "description": "适用于 RG DS Plus 的原生哔哩哔哩客户端。上屏播放视频并显示视频信息，下屏可浏览推荐、搜索、评论、历史和收藏。扫码登录可同步账号，评论支持滑动、展开回复和加载更多。1.1 版界面采用 GPU 合成并保留软件回退。内置 libmpv 软件解码，当前系统内核建议使用 720p AVC。访问哔哩哔哩需要联网，视频和弹幕保存在应用目录，更新后保留数据和缓存。",
+    "genre": "影音与媒体"
+  },
+  "manganana": {
+    "summary": "双屏漫画阅读器，支持在线书源、拼音搜索和章节离线下载。",
+    "description": "适用于 RG DS Plus 的双屏漫画阅读器。跨页按从右到左的顺序显示，右屏为第一页，左屏为第二页。首页提供继续阅读、热门榜单、历史记录和统计。支持四个书源、拼音输入、章节切换、缩略图、书签、翻页动画和手势或摇杆缩放。可缓存章节供离线阅读，查看空间占用并按章节清理。亮度、预读深度和书源均可设置。历史、配置与缓存保存在应用目录，书源可用性取决于上游站点和网络。",
+    "genre": "影音与媒体"
+  },
+  "bananabrowser": {
+    "summary": "双屏浏览器，上屏浏览网页和播放视频，下屏触控操作并使用软键盘。",
+    "description": "基于 WPE WebKit 和 Dear ImGui，面向配备 3 GB 内存和双屏触控的 RG DS。上屏显示网页和全屏视频，下屏提供地址栏、标签页、书签、历史、下载、软键盘和触控板。支持英语和巴西葡萄牙语，提供广告拦截、影院模式及 480p 或 384p 渲染。需连接 Wi-Fi，下载和安装大小各约 640 MB，安装或更新时需预留约 1.4 GB。登录信息、书签、历史、标签和设置保存在 roms/ports/BananaBrowser/userdata，更新或卸载后仍保留。",
+    "genre": "浏览器"
+  },
+  "cananafilemanager": {
+    "summary": "通过手机或电脑浏览器管理掌机存储卡，支持上传、重命名、压缩、查看游戏封面和安装商店应用。",
+    "description": "同一 Wi-Fi 下，用手机、平板或电脑浏览器管理掌机的两张存储卡。支持拖放上传整个文件夹、下载 ZIP、重命名、删除、新建目录和搜索。上传采用 4 MB 分块，中断后可继续。游戏管理页识别 22 个平台，匹配天马、ES-DE、SaveDeck 等本地封面。商店管理页支持安装、更新和卸载应用。掌机下屏显示服务状态、访问地址、二维码、电量和传输进度，并支持合盖防休眠。界面、菜单和文档为简体中文。HTTP 端口为 8081，HTTPS 端口为 8444，更新保留应用数据目录内的证书和日志。",
+    "genre": "实用工具"
+  }
+}

@@ -7,4 +7,7 @@ for f in /usr/share/banana/linksave/profiles/*.json; do
     b=${f##*/}
     [ -f "$D/profiles/$b" ] || cp "$f" "$D/profiles/$b"
 done
+if [ ! -e "$D/Config/config.toml" ]; then
+    /usr/bin/linksave config init --root /data --data-dir "$D" >/dev/null 2>&1 || exit 1
+fi
 exec /usr/bin/linksave-ui

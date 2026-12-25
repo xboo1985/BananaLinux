@@ -306,6 +306,7 @@ int main(int argc, char **argv) {
     apps.push_back({ "onscripter", "ONScripter Yuri 视觉小说", "主界面新增 ONScripter 原生机种栏（放 /roms/ons）", "", false, false });
 
     apps.push_back({ "easyrpg", "EasyRPG 中文游戏选择器", "RPG Maker 2000 / 2003 · 游戏放入 /roms/easyrpg", "0.7.1", false, false });
+    apps.push_back({ "pc98", "BananOS-PC98 双屏模拟器", "触摸键盘与触摸板 · 游戏放入 /roms/pc98", "1.0.2", false, false });
 
     apps.push_back({ "qmunana", "Qmunana QQ 音乐", "非官方双屏音乐客户端 · 需联网", "1.2.1", false, false });
     apps.push_back({ "bilinana", "Bilinana 哔哩哔哩", "双屏视频客户端 · 需联网", "1.1.7", false, false });

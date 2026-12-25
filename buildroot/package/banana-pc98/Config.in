@@ -1,0 +1,5 @@
+config BR2_PACKAGE_BANANA_PC98
+	bool "banana-pc98"
+	depends on BR2_aarch64
+	help
+	  Optional offline PC-98 package for the China Edition wizard.

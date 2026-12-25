@@ -18,6 +18,7 @@ config BR2_PACKAGE_BANANA_UI
 	select BR2_PACKAGE_LINKSAVE
 	select BR2_PACKAGE_BANANA_SYNCTHING
 	select BR2_PACKAGE_BANANA_EASYRPG
+	select BR2_PACKAGE_BANANA_PC98
 	select BR2_PACKAGE_BANANA_MEDIA
 	help
 	  Banana's frontend: ROCKNIXDS Pixel's engine drawn in software straight onto both panels, and its helpers

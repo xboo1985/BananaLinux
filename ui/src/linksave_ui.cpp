@@ -179,13 +179,14 @@ static std::string configUrl() {
     std::ifstream in("/data/linksave/Config/config.toml");
     std::string line;
     while (std::getline(in, line)) {
-        auto p = line.find("url");
-        if (p == std::string::npos) continue;
+        auto p = line.find_first_not_of(" \t");
+        if (p == std::string::npos || line.compare(p, 3, "url") != 0) continue;
         auto q1 = line.find('"', p);
         if (q1 == std::string::npos) continue;
         auto q2 = line.find('"', q1 + 1);
         if (q2 == std::string::npos) continue;
-        return line.substr(q1 + 1, q2 - q1 - 1);
+        auto url = line.substr(q1 + 1, q2 - q1 - 1);
+        if (url != "https://nas.example.com/dav") return url;
     }
     return "";
 }
@@ -202,12 +203,13 @@ static State queryState() {
     }
     std::string status = field("/data/linksave/last-result.txt", "status");
     st.detail = field("/data/linksave/last-result.txt", "detail");
-    if (!hasUrl || status == "unconfigured") {
+    if (!hasUrl) {
         st.phase = Phase::Unconfigured;
         if (st.detail.empty()) st.detail = "请在电脑上编辑 /data/linksave/Config/config.toml";
         st.url = hasUrl ? st.url : "尚未填写 WebDAV";
         return st;
     }
+    if (status == "unconfigured") st.detail.clear();
     if (status == "conflict") st.phase = Phase::Conflict;
     else if (status == "error") st.phase = Phase::Failed;
     else if (status == "ok") st.phase = Phase::Ok;

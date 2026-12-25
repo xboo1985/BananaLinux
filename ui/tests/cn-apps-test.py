@@ -218,7 +218,7 @@ class Card(unittest.TestCase):
         custom.write_text("custom")
         cfm = self.g["CFM"]
         cfm.mkdir(parents=True)
-        for name, value in (("VERSION", "1.0.11"), ("menu.py", "newer"), ("launch.sh", "newer")):
+        for name, value in (("VERSION", "1.0.27"), ("menu.py", "newer"), ("launch.sh", "newer")):
             (cfm / name).write_text(value)
         (self.tiles / "CananaFileManager.sh").write_bytes(self.g["store_tile"]("CananaFileManager", cfm))
         self.main("add", "filemanager")
@@ -489,6 +489,61 @@ class Card(unittest.TestCase):
             model.write_text(device)
             result = subprocess.check_output(["sh", LIB / "board", board, model, cmdline], env={"PATH": os.environ["PATH"]})
             self.assertEqual(result.decode().strip(), expected)
+
+    def pc_fixture(self):
+        import shutil
+        src = self.share / "pc98"
+        if os.getenv("PC98_FIXTURE"):
+            shutil.copytree(os.environ["PC98_FIXTURE"], src)
+        else:
+            (src / "bin").mkdir(parents=True)
+            for name in ("launch.sh", "bin/kairo98", "kairo98-font.bmp", "kairo98.conf"):
+                (src / name).write_bytes(b"default")
+            (src / "VERSION").write_text("1.0.2")
+            (src / "merge-systems.py").write_text(
+                'DEFAULT_RUN = "launcher"\n'
+                'def merge(lines, mode, path):\n'
+                '    block = ["[pc98]\\n", "run = launcher\\n"]\n'
+                '    if mode == "--remove": return [] if lines == block else lines\n'
+                '    return lines or block\n')
+        return self.data / "store/apps/bananos-pc98"
+
+    def test_pc98_lifecycle(self):
+        app = self.pc_fixture()
+        config = self.conf / "systems.conf"
+        for _ in range(2):
+            self.main("add", "pc98")
+            self.assertEqual(config.read_text().count("[pc98]"), 1)
+            self.assertTrue(os.access(app / "bin/kairo98", os.X_OK))
+            self.assertTrue(os.access(app / "launch.sh", os.X_OK))
+            self.assertEqual(len(ET.parse(self.xml).findall("game")), 1)
+        (app / "states").mkdir()
+        (app / "states/save").write_bytes(b"save")
+        (app / "kairo98.conf").write_text("personal")
+        self.main("del", "pc98")
+        self.assertFalse((app / "bin/kairo98").exists())
+        self.assertNotIn("[pc98]", config.read_text())
+        self.main("add", "pc98")
+        self.assertEqual((app / "states/save").read_bytes(), b"save")
+        self.assertEqual((app / "kairo98.conf").read_text(), "personal")
+
+    def test_pc98_external_and_rollback(self):
+        app = self.pc_fixture()
+        config = self.conf / "systems.conf"
+        config.write_text("[pc98]\nrun = custom\n")
+        self.xml.write_text("<broken>")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.main("add", "pc98")
+        self.assertFalse((app / "launch.sh").exists())
+        self.xml.unlink()
+        self.main("add", "pc98")
+        self.main("del", "pc98")
+        self.assertEqual(config.read_text(), "[pc98]\nrun = custom\n")
+        (app / "VERSION").write_text("2.0")
+        self.assertEqual(self.g["pc_state"](), "external")
+        for action in ("add", "del"):
+            with self.assertRaises(ValueError):
+                self.main(action, "pc98")
 
     def test_full(self):
         with patch.object(os, "fsync", side_effect=OSError(28, "full")):

@@ -15,6 +15,7 @@ transfer.pid 在合盖时仍会进入休眠流程——插着电时还会 SIGSTO
 - 进程异常退出留下的过期标记由 reap() 清理并恢复。
 状态都在 /run/banana/awake-holds（tmpfs），重启自动清空。
 """
+import json
 import os
 import time
 
@@ -32,6 +33,10 @@ GAME_PID = os.path.join(RUN_DIR, "game.pid")
 TRANSFER_PID = os.path.join(RUN_DIR, "transfer.pid")
 SAVED_GAME = os.path.join(HOLD_DIR, "game.saved")
 OWNED_TP = os.path.join(HOLD_DIR, "transfer.owned")
+STATE_FILE = os.path.join(HOLD_DIR, "awake.json")
+# 防休眠倒计时选项（秒）：10 / 20 / 30 分钟，0 = 不限时
+LIMITS = (600, 1200, 1800, 0)
+DEFAULT_LIMIT = 600
 
 
 def _read(path):
@@ -214,6 +219,129 @@ def _reap_locked():
     else:
         _restore_locked()
     return holders
+
+
+# ---------- 共享防休眠开关状态（掌机菜单与网页端联动，/run 下随重启清空） ----------
+def _state_default():
+    return {"on": False, "limit": DEFAULT_LIMIT, "last": 0.0, "by": "", "reason": ""}
+
+
+def _state_read_locked():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            out = _state_default()
+            out["on"] = bool(d.get("on"))
+            try:
+                lim = int(d.get("limit"))
+                if lim in LIMITS:
+                    out["limit"] = lim
+            except (TypeError, ValueError):
+                pass
+            try:
+                out["last"] = float(d.get("last") or 0.0)
+            except (TypeError, ValueError):
+                pass
+            out["by"] = str(d.get("by") or "")
+            out["reason"] = str(d.get("reason") or "")
+            return out
+    except Exception:
+        pass
+    return _state_default()
+
+
+def _state_write_locked(raw):
+    os.makedirs(HOLD_DIR, mode=0o700, exist_ok=True)
+    _write_atomic(STATE_FILE, json.dumps(raw, ensure_ascii=False))
+
+
+def _state_view(raw, now=None, expired=False):
+    now = time.time() if now is None else now
+    on = bool(raw.get("on"))
+    limit = raw.get("limit")
+    if limit not in LIMITS:
+        limit = DEFAULT_LIMIT
+    last = float(raw.get("last") or 0.0) if on else 0.0
+    until = (last + limit) if (on and limit > 0 and last) else 0.0
+    if not on:
+        remaining = 0
+    elif limit <= 0:
+        remaining = -1
+    else:
+        remaining = max(0, int(round(until - now)))
+    return {"on": on, "limit": limit, "last": last, "until": until, "remaining": remaining,
+            "by": str(raw.get("by") or ""), "reason": str(raw.get("reason") or ""),
+            "expired": bool(expired)}
+
+
+def _drop_all_holds_locked():
+    try:
+        names = os.listdir(HOLD_DIR)
+    except OSError:
+        names = []
+    for n in names:
+        if n.startswith("hold-"):
+            try:
+                os.unlink(os.path.join(HOLD_DIR, n))
+            except OSError:
+                pass
+    _reap_locked()
+
+
+def get_state():
+    """读取共享防休眠状态；到点自动关闭并清掉全部持有标记。"""
+    def go():
+        raw = _state_read_locked()
+        now = time.time()
+        expired = False
+        if raw.get("on") and raw.get("limit", DEFAULT_LIMIT) > 0:
+            until = float(raw.get("last") or 0.0) + raw["limit"]
+            if now >= until:
+                raw.update({"on": False, "last": 0.0, "reason": "idle", "by": ""})
+                _state_write_locked(raw)
+                _drop_all_holds_locked()
+                expired = True
+        return _state_view(raw, now, expired)
+    return _with_lock(go) or _state_view(_state_default())
+
+
+def set_state(on, limit=None, by="", reason=None):
+    """设置共享防休眠开关：on=True 打开/改倒计时（重置计时）；on=False 统一关闭并清掉两端保持。"""
+    def go():
+        raw = _state_read_locked()
+        now = time.time()
+        if limit is not None:
+            try:
+                lim = int(limit)
+                if lim in LIMITS:
+                    raw["limit"] = lim
+            except (TypeError, ValueError):
+                pass
+        if on:
+            raw.update({"on": True, "last": now, "by": str(by or ""), "reason": ""})
+            _state_write_locked(raw)
+        else:
+            raw.update({"on": False, "last": 0.0, "by": str(by or ""),
+                        "reason": str(reason or "off")})
+            _state_write_locked(raw)
+            _drop_all_holds_locked()
+        return _state_view(raw, now)
+    return _with_lock(go) or _state_view(_state_default())
+
+
+def touch(by=""):
+    """有操作 / 传输时续期倒计时（only limit>0）；by 记录最近操作来源。"""
+    def go():
+        raw = _state_read_locked()
+        now = time.time()
+        if raw.get("on") and raw.get("limit", DEFAULT_LIMIT) > 0:
+            raw["last"] = now
+            if by:
+                raw["by"] = str(by)
+            _state_write_locked(raw)
+        return _state_view(raw, now)
+    return _with_lock(go) or _state_view(_state_default())
 
 
 def acquire(owner):

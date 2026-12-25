@@ -34,7 +34,6 @@ BANANA_SYSTEMS = {
     "3ds": {"name": "Nintendo 3DS", "ext": ("3ds", "cci", "cxi", "app", "cia", "3dsx", "zip", "7z")},
     "gameandwatch": {"name": "Game & Watch", "ext": ("zip",)},
     "pico-8": {"name": "PICO-8", "ext": ("p8", "p8.png")},
-    "ports": {"name": "Ports", "ext": ("sh",)},
     "psp": {"name": "PSP", "ext": ("iso", "cso", "chd", "pbp")},
     "ps2": {"name": "PlayStation 2", "ext": ("iso", "chd", "cso", "bin", "cue", "m3u", "zip", "7z")},
     "arcade": {"name": "Arcade (FBNEO)", "ext": ("zip", "7z")},
@@ -149,10 +148,16 @@ def scan_target(root):
     """读掌机卡里的 /roms：每个平台已有 ROM（stem.lower() -> 相对路径）与封面 stem 集合。
 
     只读，不写任何东西。返回：
-      {free, total, systems: {sid: {folder, roms: {stem: rel}, items: [{stem, ext, name, rel, size}],
-        media: {box: [stem...], ...}, mediaFiles: {box: {stem: 实际文件名}, ...}}}}
+      {free, total, systems: {sid: {folder, roms: {stem: rel}, items: [{stem, ext, name, rel, size, folder}],
+        media: {box: [stem...], ...}, mediaFiles: {box: {stem: 实际文件名}, ...},
+        folders: [目录名...], mediaByFolder: {目录名: mediaFiles 同构},
+        romsByFolder: {目录名: {stem: rel}}}}}
     items 供「掌机已有 ROM」管理页列出/删除卡上全部 ROM（含子目录、真实文件名与大小）；
     roms / media / mediaFiles 仍用于本地 ROM 对比。
+
+    同一平台可能散在多个目录（如卡 2 上同时有 roms/gba 与 roms/GBA hack，大小写不同
+    在 Linux 上是两个目录）：items 逐项带 folder，封面映射按目录分开放在
+    mediaByFolder，避免预览 / 删除时拿 A 目录的素材去 B 目录拼路径。
     """
     out = {"systems": {}}
     free, total = _free_total(root)
@@ -178,8 +183,19 @@ def scan_target(root):
             continue
         exts = {str(e).lower() for e in BANANA_SYSTEMS[sid]["ext"]}
         entry = out["systems"].setdefault(
-            sid, {"folder": name, "roms": {}, "items": [], "media": {s: [] for s in MEDIA_SLOTS},
-                  "mediaFiles": {s: {} for s in MEDIA_SLOTS}})
+            sid, {"folder": name, "roms": {}, "items": [],
+                  "media": {s: [] for s in MEDIA_SLOTS},
+                  "mediaFiles": {s: {} for s in MEDIA_SLOTS},
+                  "folders": [], "mediaByFolder": {}, "mediaPathByFolder": {},
+                  "romsByFolder": {}})
+        # 目录名与平台 id 完全同名（gba / NDS 等）的视为主目录；别名目录（GBA hack / FC）不抢主目录
+        if low == sid:
+            entry["folder"] = name
+        fmedia = {s: {} for s in MEDIA_SLOTS}
+        fstems = {s: set() for s in MEDIA_SLOTS}
+        fpaths = {s: {} for s in MEDIA_SLOTS}
+        f_roms = {}
+        fitems = []
         # ROM：最多两层子目录，跳过 media
         try:
             for cur, dirs, files in os.walk(base):
@@ -193,19 +209,20 @@ def scan_target(root):
                         fp = os.path.join(cur, f)
                         rel = os.path.relpath(fp, base).replace(os.sep, "/")
                         entry["roms"].setdefault(stem.lower(), rel)
+                        f_roms.setdefault(stem.lower(), rel)
                         try:
                             size = os.path.getsize(fp)
                         except OSError:
                             size = 0
-                        entry["items"].append({"stem": stem, "ext": ext, "name": f,
-                                               "rel": rel, "size": size})
+                        fitems.append({"stem": stem, "ext": ext, "name": f,
+                                       "rel": rel, "size": size, "folder": name})
         except OSError:
             pass
-        entry["items"].sort(key=lambda it: it["rel"].lower())
+        fitems.sort(key=lambda it: it["rel"].lower())
+        entry["items"].extend(fitems)
         # 封面槽：文件 stem 集合（png / jpg / webp / jpeg 都算；大小写不敏感）
         for slot in MEDIA_SLOTS:
             d = os.path.join(base, "media", slot)
-            stems = set()
             files = {}
             if os.path.isdir(d):
                 try:
@@ -216,12 +233,54 @@ def scan_target(root):
                         st_, ext_ = os.path.splitext(n)
                         if st_ and ext_.lower() in (".png", ".jpg", ".jpeg", ".webp"):
                             low_stem = st_.lower()
-                            stems.add(low_stem)
+                            fstems[slot].add(low_stem)
                             files.setdefault(low_stem, n)
+                            fpaths[slot].setdefault(low_stem, "media/%s/%s" % (slot, n))
+                            entry["mediaFiles"][slot].setdefault(low_stem, n)
                 except OSError:
                     pass
-            entry["media"][slot] = sorted(stems)
-            entry["mediaFiles"][slot] = files
+            fmedia[slot] = files
+        # roms/<平台>/Imgs/ 也是封面：media/box 没覆盖到的 stem 用它兜底（路径记录实际目录）
+        imgs_name = ""
+        try:
+            for n in os.listdir(base):
+                if n.lower() == "imgs" and os.path.isdir(os.path.join(base, n)):
+                    imgs_name = n
+                    break
+        except OSError:
+            pass
+        if imgs_name:
+            idir = os.path.join(base, imgs_name)
+            try:
+                for n in os.listdir(idir):
+                    fp = os.path.join(idir, n)
+                    if not os.path.isfile(fp):
+                        continue
+                    st_, ext_ = os.path.splitext(n)
+                    if not st_ or ext_.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                        continue
+                    low_stem = st_.lower()
+                    if low_stem in fmedia.get("box", {}):
+                        continue
+                    fstems["box"].add(low_stem)
+                    fmedia.setdefault("box", {})[low_stem] = n
+                    fpaths.setdefault("box", {})[low_stem] = "%s/%s" % (imgs_name, n)
+                    entry["mediaFiles"].setdefault("box", {}).setdefault(low_stem, n)
+            except OSError:
+                pass
+        entry["folders"].append(name)
+        entry["mediaByFolder"][name] = fmedia
+        entry["mediaPathByFolder"][name] = fpaths
+        entry["romsByFolder"][name] = f_roms
+        # 合并的 media 仅给本地 ROM 对比 / 计数用（各目录 stem 取并集）
+        for slot in MEDIA_SLOTS:
+            merged = set(entry["media"][slot]) | fstems[slot]
+            entry["media"][slot] = sorted(merged)
+    # 主目录排前，其余按名字
+    for sid, entry in out["systems"].items():
+        main = entry.get("folder")
+        entry["items"].sort(key=lambda it: (0 if it.get("folder") == main else 1,
+                                            it.get("folder", ""), it.get("rel", "").lower()))
     return out
 
 
@@ -286,9 +345,12 @@ _TEXTS = {
     "empty2": "当前筛选下没有游戏",
     "footnote": "封面目标路径：roms/<平台>/media/box/<名字>.<png|jpg>（字标在 media/label）。"
         "掌机上已有同名 ROM 时跳过 ROM，只补缺的封面 / 字标；WebP 会在浏览器里转成 PNG。"
+        "右上角「⚡ 自动刮削」会先弹出二次菜单选择平台 / 游戏 / 刮削阶段，依次执行："
+        "① 卡1/卡2 内部天马 · ES-DE · Imgs 素材匹配 → ② 在线刮削，只补缺失的封面；"
+        "两卡 roms/<平台>/Imgs 也是封面。"
         "手动封面只影响本次上传；要从掌机清理，先勾选游戏再点「删除所选」（可选仅删封面或删 ROM 与封面）。"
         "切到「掌机已有 ROM」可不选本地目录，直接列出卡上已有游戏与封面并清理；"
-        "点「匹配封面」可直接选择本地封面素材文件夹（也可用第 1 段已选素材），给卡上缺封面的游戏补图（只传封面，不动 ROM）。",
+        "点「匹配封面」可单独选择本地素材文件夹匹配封面（也可用第 1 段已选素材），不动 ROM 与已有封面。",
     "uptitle": "准备传输",
     "pause": "⏸ 暂停",
     "resume": "▶ 继续",
@@ -325,7 +387,8 @@ def render_library(root_key, lang="zh", roots=None):
               .replace("@@ROOTLINKS@@", root_links)
               .replace("@@BACKHREF@@", "/?root=" + html.escape(root_key))
               .replace("@@STOREHREF@@", "/store?root=" + urllib.parse.quote(root_key))
-              .replace("@@THEMEHREF@@", "/themes?root=" + urllib.parse.quote(root_key)))
+              .replace("@@THEMEHREF@@", "/themes?root=" + urllib.parse.quote(root_key))
+              .replace("@@MEDIAHREF@@", "/media?root=" + urllib.parse.quote(root_key)))
     return out
 
 
@@ -366,7 +429,12 @@ select,input[type=text]{padding:7px 9px;border:1px solid #ccd2da;border-radius:8
 .chip.ok{background:#e9f7ee;border-color:#bfe3cd;color:#1d5c34}
 .chip.bad{background:#fdecec;border-color:#f2c5c5;color:#8c2b2b}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.modes{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.modes{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.asbar{height:8px;border-radius:5px;background:#e9eef5;overflow:hidden}
+.asbar>i{display:block;height:100%;width:0;background:#3a7bd5;transition:width .2s}
+#asLog{display:none;margin:6px 0 0;max-height:130px;overflow:auto;white-space:pre-wrap;background:#f4f7fa;border:1px solid #e2e8ef;border-radius:8px;padding:6px 8px;font:11.5px/1.5 ui-monospace,Consolas,monospace;color:#4a5a6a}
+html.dark .asbar{background:#232c37}
+html.dark #asLog{background:#161d26;border-color:#2c3642;color:#9fb0c2}
 .toolbar input[type=text]{flex:1 1 200px;min-width:140px}
 #selInfo{margin-left:auto;font-size:12px;color:#5a6a7a}
 .glist{margin-top:10px;border:1px solid #e3e8ef;border-radius:10px;overflow:hidden;background:#fff}
@@ -426,6 +494,22 @@ select,input[type=text]{padding:7px 9px;border:1px solid #ccd2da;border-radius:8
 .wacts .ract{background:#ffffffd9}
 .mask{position:fixed;inset:0;background:#0008;display:none;align-items:center;justify-content:center;z-index:300;padding:16px}
 .mask.on{display:flex}
+.asd-t{font-weight:600;font-size:12.5px;margin:9px 0 4px;color:#1b2a3a}
+.asd-chips{display:flex;gap:6px;flex-wrap:wrap}
+.asd-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid #dbe5f0;border-radius:999px;padding:3px 9px;font-size:12px;cursor:pointer;user-select:none;background:#eef3f9;color:#33516e}
+.asd-chip.on{border-color:#3a7bd5;background:#e3f0ff;color:#1a4d80}
+.asd-games{max-height:170px;overflow:auto;border:1px solid #dbe5f0;border-radius:8px;padding:3px 6px;background:#f7fafd}
+.asd-item{display:flex;align-items:center;gap:6px;padding:2px 0;font-size:12.5px;border-bottom:1px dashed #e3e8ef}
+.asd-item:last-child{border-bottom:none}
+.asd-item span:first-of-type{flex:1;min-width:0;word-break:break-all}
+.asd-opt{display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12.5px}
+.asd-opt label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.asd-opt label.dis{opacity:.45;cursor:not-allowed}
+html.dark .asd-t{color:#cfe0f2}
+html.dark .asd-chip{background:#223041;border-color:#2f4256;color:#a9c4df}
+html.dark .asd-chip.on{background:#1b2a3d;border-color:#6aa9ff;color:#cfe4ff}
+html.dark .asd-games{background:#141b23;border-color:#2a3644}
+html.dark .asd-item{border-color:#26313f}
 .dlgbox{background:#fff;color:#222;border-radius:12px;width:100%;max-width:560px;max-height:84vh;display:flex;flex-direction:column;padding:14px 16px;box-shadow:0 12px 40px #0005}
 .dlgbox h3{margin:0 0 8px;font-size:15px;color:#1a4d80}
 .dlgbody{overflow:auto;font-size:13px;line-height:1.6;color:#334}
@@ -506,8 +590,9 @@ html.dark .dlgwarn{background:#3a1d1d;border-color:#5c2d2d;color:#f0a3a3}
 <span class="libtag">[[libtag]]</span>
 <a class="root" href="@@STOREHREF@@" title="商店管理">🛒 商店管理</a>
 <a class="root" href="@@THEMEHREF@@" title="主题管理">🎨 主题管理</a>
+
 <span class="sp"></span>
-<button id="wk" class="wk" onclick="awakeToggle()" title="掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉">☕ 防休眠：关</button>
+<button id="wk" class="wk" onclick="awakeToggle()" title="掌机与网页联动的防休眠开关：可选 10 / 20 / 30 分钟或 不限时倒计时">☕ 防休眠：关</button>
 <button id="th" class="wk" onclick="themeToggle()" title="深色 / 浅色主题切换">🌙 深色</button>
 </header>
 <main>
@@ -545,6 +630,14 @@ html.dark .dlgwarn{background:#3a1d1d;border-color:#5c2d2d;color:#f0a3a3}
  <div class="modes">
   <button class="btn" id="mLib" onclick="setMode('local')">[[tab_local]]</button>
   <button class="btn" id="mCard" onclick="setMode('card')">[[tab_card]]</button>
+  <span style="flex:1"></span>
+  <button class="btn pri" id="asBtn" onclick="openAutoScrapeDlg()" title="弹出二次菜单选择平台 / 游戏 / 刮削阶段；顺序：① 卡1/卡2 天马·ES·Imgs 素材匹配 → ② 在线刮削，只补封面，已有图不覆盖">⚡ 自动刮削</button>
+ </div>
+ <div id="asPanel" style="display:none;margin:-4px 0 10px">
+  <div class="asbar"><i id="asBar"></i></div>
+  <div id="asTxt" class="hint" style="margin-top:4px"></div>
+  <div style="margin-top:6px"><button class="btn sm" id="asStop" onclick="stopAutoScrape()">⏹ 停止刮削</button></div>
+  <pre id="asLog"></pre>
  </div>
  <div id="summary" class="chips" style="margin-top:0"></div>
  <div class="toolbar" style="margin-top:10px">
@@ -1236,18 +1329,33 @@ function clearMedia(){
 }
 /* ===== 掌机已有 ROM：不选本地目录，直接浏览 / 清理卡上 ROM 与封面 ===== */
 function activeGames(){return MODE==='card'?CGAMES:GAMES;}
+function mediaFilesOf(ts,folder){
+ if(!ts)return {};
+ const by=ts.mediaByFolder||{};
+ if(folder&&by[folder])return by[folder];
+ if(Object.keys(by).length&&folder)return {box:{},cart:{},label:{}};
+ return ts.mediaFiles||{};
+}
+function mediaPathOf(ts,folder,slot,low,fn){
+ const pb=((ts&&ts.mediaPathByFolder)||{})[folder]||{};
+ const rel=((pb[slot]||{})[low])||'';
+ if(rel)return rel;
+ return 'media/'+slot+'/'+fn;
+}
 function buildCardGames(){
  CGAMES=[];
  const sys=(TARGET&&TARGET.systems)||{};
  for(const sid in sys){
-  const ts=sys[sid],items=ts.items||[],mf=ts.mediaFiles||{};
+  const ts=sys[sid],items=ts.items||[];
   for(const it of items){
    const low=String(it.stem||'').toLowerCase();
-   const box=(mf.box||{})[low]||'',label=(mf.label||{})[low]||'';
+   const folder=it.folder||ts.folder||sid;
+   const mf=mediaFilesOf(ts,folder);
+   const box=(mf.box||{})[low]||'',cart=(mf.cart||{})[low]||'',label=(mf.label||{})[low]||'';
    const rel=String(it.rel||''),i=rel.lastIndexOf('/');
-   CGAMES.push({sys:sid,stem:it.stem,name:it.name||it.stem,ext:it.ext||'',rel:rel,size:it.size||0,
-    dir:i>0?rel.slice(0,i):'',key:'c|'+sid+'|'+rel,card:true,artStem:low,hasRom:true,
-    hasBox:!!box,hasLabel:!!label,art:{box:null,label:null},need:false});
+   CGAMES.push({sys:sid,folder:folder,stem:it.stem,name:it.name||it.stem,ext:it.ext||'',rel:rel,size:it.size||0,
+    dir:i>0?rel.slice(0,i):'',key:'c|'+sid+'|'+folder+'|'+rel,card:true,artStem:low,hasRom:true,
+    hasBox:!!box,hasCart:!!cart,hasLabel:!!label,art:{box:null,cart:null,label:null},need:false});
   }
  }
 }
@@ -1305,7 +1413,7 @@ function matchAllMedia(){
   if(g.manualBox)g.art.box=g.manualBox;}
 }
 /* ===== 掌机已有 ROM：用第 1 段的本地素材匹配缺的封面并只上传封面 ===== */
-function cardFolderOf(g){const ts=targetSys(g.sys);return (ts&&ts.folder)||g.sys;}
+function cardFolderOf(g){if(g&&g.folder)return g.folder;const ts=targetSys(g&&g.sys);return (ts&&ts.folder)||g.sys;}
 function buildCardCoverActions(games){
  const out=[],seen={};
  function add(a){const k=a.dir+'|'+String(a.name).toLowerCase();if(seen[k])return;seen[k]=1;out.push(a);}
@@ -1413,6 +1521,202 @@ function updateTargetInfo(){
  if(TARGET.free!=null)s+=L(' · 可用 ')+fmt(TARGET.free);
  $('tgtInfo').textContent=s;
 }
+/* ===== 自动刮削：① 卡1/卡2 天马·ES 素材匹配 → ② 在线刮削（仅封面） ===== */
+let AS_POLL=null,AS_RUN=false,AS_PREV=false,AS_ST=null;
+function jpost(u,body){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(r){return r.json();});}
+function asRender(st){
+ const panel=$('asPanel'),bar=$('asBar'),txt=$('asTxt'),log=$('asLog'),btn=$('asBtn');
+ if(!panel)return;
+ const job=(st&&st.job)||{},running=!!job.running;
+ if(!job.phase&&!running){
+  panel.style.display='none';
+  if(btn){btn.disabled=!!up.running;btn.textContent=L('⚡ 自动刮削');}
+  return;
+ }
+ panel.style.display='';
+ if(btn){btn.disabled=running||!!up.running;btn.textContent=running?L('⏳ 刮削中…'):L('⚡ 自动刮削');}
+ const sb=$('asStop');if(sb){const stopping=!!(st&&st.stopping);sb.disabled=stopping;sb.textContent=stopping?L('停止中…'):L('⏹ 停止刮削');}
+ const pct=job.total>0?Math.min(100,Math.round(job.done*100/job.total)):0;
+ bar.style.width=((job.phase==='done'&&!running)?100:pct)+'%';
+ let line=(running?L('进行中'):L('已结束'))+'：'+(job.phaseText||job.phase||'');
+ if(job.total)line+='  '+job.done+'/'+job.total;
+ if(job.msg)line+=' · '+job.msg;
+ if(job.error)line+=' · '+job.error;
+ txt.textContent=line;
+ const logs=(job.log||[]).slice(-30);
+ log.textContent=logs.join('\n');
+ log.style.display=logs.length?'block':'none';
+}
+function asSummary(job){
+ const r=(job&&job.result)||{},parts=[];
+ if(r.local)parts.push(L('本地天马/ES ')+(r.local.written||0)+L(' 张'));
+ if(r.online)parts.push(L('服务器 ')+((r.online.box||0)+(r.online.cart||0))+L(' 张'));
+ if(r.device&&r.device.ran)parts.push(L('在线刮削已执行'));
+ return parts.length?('：'+parts.join('，')):'';
+}
+function asPoll(silent){
+ return jget('/api/media/state?root='+e(R)).then(function(st){
+  if(!st||st.ok===false){if(!silent)toast((st&&st.error)||L('读取刮削状态失败'));return;}
+  AS_ST=st;
+  const job=st.job||{},running=!!job.running;
+  asRender(st);
+  if(running){
+   AS_RUN=true;AS_PREV=true;
+   if(!AS_POLL)AS_POLL=setTimeout(function(){AS_POLL=null;asPoll(true);},1200);
+  }else{
+   AS_RUN=false;
+   if(AS_PREV){
+    AS_PREV=false;
+    if(job.phase==='error')toast(L('自动刮削出错：')+(job.error||''));
+    else if(job.phase==='stopped')toast(L('自动刮削已停止'));
+    else toast(L('自动刮削完成')+asSummary(job));
+    refreshTarget(true);
+   }
+  }
+ }).catch(function(err){if(!silent)toast(L('读取刮削状态失败：')+((err&&err.message)||err));});
+}
+function stopAutoScrape(){
+ jpost('/api/media/stop?root='+e(R),{}).then(function(r){
+  if(!r||!r.ok){toast((r&&r.error)||L('停止失败'));return;}
+  toast(r.stopping?L('正在停止…'):(r.msg||L('当前没有运行中的任务')));
+  asPoll(true);
+ }).catch(function(err){toast(L('停止失败：')+((err&&err.message)||err));});
+}
+/* ===== 自动刮削二次菜单：选平台 / 游戏 / 阶段 / 类型 ===== */
+let ASD=null;
+function asDlgSys(id){
+ if(!ASD)return;
+ ASD.systems[id]=!ASD.systems[id];
+ asDlgRender();
+}
+function asDlgSetStage(k,v){if(ASD)ASD.stages[k]=!!v;}
+function asDlgSetSlot(k,v){if(ASD)ASD.slots[k]=!!v;}
+function asDlgSearch(v){if(!ASD)return;ASD.q=(v||'').trim().toLowerCase();asDlgRenderGames();}
+function asDlgAll(v){
+ if(!ASD)return;
+ const q=ASD.q;
+ (ASD.data.games||[]).forEach(function(g){
+  if(!ASD.systems[g.sys])return;
+  if(q&&(g.stem+' '+g.name+' '+g.folder).toLowerCase().indexOf(q)<0)return;
+  ASD.games[g.key]=v;
+ });
+ asDlgRenderGames();
+}
+function asDlgSelInSys(){
+ const out=[],all=[];
+ if(!ASD)return {sel:out,all:all};
+ (ASD.data.games||[]).forEach(function(g){
+  if(!ASD.systems[g.sys])return;
+  all.push(g);
+  if(ASD.games[g.key])out.push(g);
+ });
+ return {sel:out,all:all};
+}
+function asDlgCnt(){
+ const el=$('asdCnt');if(!el||!ASD)return;
+ const r=asDlgSelInSys();
+ el.textContent=L('已选 ')+r.sel.length+L(' / 当前平台 ')+r.all.length+L(' / 总计 ')+(ASD.data.games||[]).length;
+}
+function asDlgRenderGames(){
+ const box=$('asdGames');if(!box||!ASD){asDlgCnt();return;}
+ const q=ASD.q,arr=[];
+ (ASD.data.games||[]).forEach(function(g){
+  if(!ASD.systems[g.sys])return;
+  if(q&&(g.stem+' '+g.name+' '+g.folder).toLowerCase().indexOf(q)<0)return;
+  arr.push(g);
+ });
+ const max=300,shown=arr.slice(0,max);
+ let h='';
+ if(!arr.length)h='<div class="hint" style="padding:6px">'+L('当前平台/搜索下没有游戏')+'</div>';
+ for(const g of shown){
+  const tags=[];
+  if(!g.has.box)tags.push(L('缺封面'));
+  h+='<label class="asd-item"><input type="checkbox" data-gk="'+esc(g.key)+'"'+(ASD.games[g.key]?' checked':'')+'>'
+   +'<span>'+esc(g.name)+'</span><span class="hint" style="flex:none">'+esc((g.sys||'').toUpperCase())+'/'+esc(g.folder)+(tags.length?' · '+tags.join(' '):'')+'</span></label>';
+ }
+ if(arr.length>max)h+='<div class="hint" style="padding:4px">'+L('仅列出前 ')+max+L(' 个（共 ')+arr.length+L(' 个），可用搜索缩小范围；全选/清空作用于当前平台+搜索的全部结果')+'</div>';
+ box.innerHTML=h;
+ asDlgCnt();
+}
+function asDlgOptsHtml(){
+ function ck(k,label,checked,dis,tip,fn){
+  return '<label'+(dis?' class="dis" title="'+esc(tip||'')+'"':'')+'><input type="checkbox" '+(checked?'checked ':'')+(dis?'disabled ':'')+'onchange="'+fn+'(\''+k+'\',this.checked)">'+esc(label)+'</label>';
+ }
+ let h='<div class="asd-t">'+L('刮削阶段')+'</div><div class="asd-opt">';
+ h+=ck('local',L('① 本地素材匹配（卡1/卡2 天马 · ES · Imgs）'),ASD.stages.local,false,'按卡上素材匹配封面','asDlgSetStage');
+ h+=ck('device',L('② 在线刮削'),ASD.stages.device,!ASD.devAvail,L('掌机没有 /usr/bin/banana-scrape'),'asDlgSetStage');
+ h+='</div>';
+ h+='<div class="asd-t">'+L('刮削类型')+'</div><div class="asd-opt">';
+ h+=ck('box',L('封面（box）'),ASD.slots.box,false,'本地/掌机/服务器都可补','asDlgSetSlot');
+ h+='</div>';
+ let note='';
+ if(!ASD.devAvail)note+=(note?' ':'')+L('在线刮削不可用，已自动跳过。');
+ if(ASD.stages.device)note+=(note?' ':'')+L('提示：在线刮削只能整卡运行，选部分平台/游戏时只保留所选范围的封面。');
+ if(note)h+='<div class="hint" style="margin-top:6px">'+esc(note)+'</div>';
+ return h;
+}
+function asDlgRender(){
+ const body=$('asdBody');if(!body||!ASD)return;
+ const d=ASD.data;
+ let h='<div class="asd-t">'+L('平台（可多选）')+'</div><div class="asd-chips">';
+ for(const s of (d.systems||[])){
+  h+='<span class="asd-chip'+(ASD.systems[s.id]?' on':'')+'" onclick="asDlgSys(\''+s.id+'\')">'+(ASD.systems[s.id]?'☑':'☐')+' '+esc((s.label||s.id).toUpperCase())+' <b>'+s.count+'</b></span>';
+ }
+ h+='</div>';
+ h+='<div class="asd-t">'+L('游戏')+' <span class="hint" id="asdCnt"></span></div>';
+ h+='<div class="row" style="gap:6px;margin-bottom:4px"><input id="asdQ" type="search" placeholder="'+esc(L('搜索游戏名（当前平台内）'))+'" oninput="asDlgSearch(this.value)" value="'+esc(ASD.q)+'" style="flex:1;min-width:120px">'
+  +'<button type="button" class="btn sm" onclick="asDlgAll(true)">'+L('全选当前')+'</button>'
+  +'<button type="button" class="btn sm" onclick="asDlgAll(false)">'+L('清空当前')+'</button></div>';
+ h+='<div class="asd-games" id="asdGames"></div>';
+ h+=asDlgOptsHtml();
+ body.innerHTML=h;
+ asDlgRenderGames();
+}
+function asDlgPayload(){
+ const d=ASD.data,sys=[];
+ for(const s of (d.systems||[]))if(ASD.systems[s.id])sys.push(s.id);
+ if(!sys.length){toast(L('至少选择一个平台'));return null;}
+ const r=asDlgSelInSys();
+ if(!r.sel.length){toast(L('至少选择一个游戏'));return null;}
+ const stages=[],slots=[];
+ ['local','device'].forEach(function(k){if(ASD.stages[k])stages.push(k)});
+ if(!stages.length){toast(L('至少选择一个刮削阶段'));return null;}
+ ['box'].forEach(function(k){if(ASD.slots[k])slots.push(k)});
+ if(!slots.length){toast(L('至少选择一个刮削类型'));return null;}
+ return {systems:sys,games:(r.sel.length===r.all.length)?[]:r.sel.map(function(g){return g.key}),stages:stages,slots:slots};
+}
+function openAutoScrapeDlg(){
+ if(up.running){toast(L('正在传输中，等传输结束再刮削'));return;}
+ if(AS_RUN){toast(L('自动刮削正在进行中…'));return;}
+ if(!TARGET){toast(L('还没读到掌机现状，稍等一下'));return;}
+ jget('/api/media/games?root='+e(R)).then(function(d){
+  if(!d||!d.ok){toast((d&&d.error)||L('读取 ROM 列表失败'));return;}
+  const devAvail=!!(d.device&&d.device.available);
+  ASD={data:d,systems:{},games:{},q:'',stages:{local:true,device:devAvail},
+       slots:{box:true},devAvail:devAvail};
+  for(const s of (d.systems||[]))ASD.systems[s.id]=true;
+  for(const g of (d.games||[]))ASD.games[g.key]=true;
+  const db=$('dlgBody');
+  if(db&&!db._asdBound){db._asdBound=1;db.addEventListener('change',function(ev){
+   const t=ev.target;if(t&&t.dataset&&t.dataset.gk&&ASD){ASD.games[t.dataset.gk]=t.checked;asDlgCnt();}
+  });}
+  openDialog({title:L('自动刮削 · 选择平台 / 游戏 / 类型'),body:'<div id="asdBody"></div>',buttons:[
+   {label:L('取消'),val:null},{label:L('开始刮削'),cls:'pri',val:'go'}
+  ]}).then(function(ans){
+   if(ans!=='go'){ASD=null;return;}
+   const payload=asDlgPayload();
+   if(!payload){return;}
+   ASD=null;
+   jpost('/api/media/scrape?root='+e(R),payload).then(function(r){
+    if(!r||!r.ok){toast((r&&r.error)||L('启动失败'));return;}
+    toast(L('自动刮削已开始：')+(r.roms||0)+L(' 个 ROM'));
+    AS_RUN=true;AS_PREV=true;asPoll(true);
+   }).catch(function(err){toast(L('启动失败：')+((err&&err.message)||err));});
+  });
+  asDlgRender();
+ }).catch(function(err){toast(L('读取 ROM 列表失败：')+((err&&err.message)||err));});
+}
+function startAutoScrape(){openAutoScrapeDlg();}
 async function refreshTarget(silent){
  try{
   const j=await jget('/api/library/target?root='+e(R));
@@ -1431,9 +1735,9 @@ function planBytes(g){return (g.needRom?g.size:0)+(g.needBox?g.art.box.size:0)+(
 function thumbUrl(g){
  if(g.card){
   if(!g._cardThumb){
-   const ts=targetSys(g.sys),mf=((ts&&ts.mediaFiles)||{}),low=g.artStem||g.stem.toLowerCase();
+   const ts=targetSys(g.sys),mf=mediaFilesOf(ts,g.folder),low=g.artStem||g.stem.toLowerCase();
    let p='';
-   for(const slot of ['box','label']){const fn=((mf[slot]||{})[low]);if(fn){p='roms/'+ts.folder+'/media/'+slot+'/'+fn;break;}}
+   for(const slot of ['box','label']){const fn=((mf[slot]||{})[low]);if(fn){p='roms/'+(g.folder||ts.folder)+'/'+mediaPathOf(ts,g.folder||ts.folder,slot,low,fn);break;}}
    g._cardThumb=p?('/api/library/thumb?root='+e(R)+'&p='+e(p)):'';
   }
   return g._cardThumb;
@@ -1539,8 +1843,9 @@ function rowTags(g){
  if(g.card){
   let t=['<span class="tg ok">✓ ROM</span>'];
   if(g.hasBox)t.push('<span class="tg ok">✓ '+L('封面')+'</span>');
-  if(g.hasLabel)t.push('<span class="tg ok">✓ '+L('字标')+'</span>');
-  if(!g.hasBox&&!g.hasLabel)t.push('<span class="tg mute">'+L('无封面')+'</span>');
+  if(g.hasCart)t.push('<span class="tg ok">✓ '+L('实体卡带')+'</span>');
+  if(g.hasLabel)t.push('<span class="tg ok">✓ '+L('卡带标签')+'</span>');
+  if(!g.hasBox&&!g.hasLabel&&!g.hasCart)t.push('<span class="tg mute">'+L('无封面')+'</span>');
   return t.join('');
  }
  let t=[];
@@ -1698,26 +2003,27 @@ function closeDialog(val){
  const r=DLG_RES;DLG_RES=null;
  if(r)r(val);
 }
-function mediaFileFor(ts,slot,keys){
- const m=((ts&&ts.mediaFiles)||{})[slot]||{};
+function mediaFileFor(ts,slot,keys,folder){
+ const m=((mediaFilesOf(ts,folder)||{})[slot])||{};
  for(const k of keys)if(m[k])return m[k];
  return '';
 }
 function cardPathsFor(g,includeRom){
  const ts=targetSys(g.sys);if(!ts)return [];
+ const folder=g.folder||ts.folder;
  const out=[];const low=g.stem.toLowerCase();
  if(includeRom){
   if(g.card){
-   if(g.rel)out.push('roms/'+ts.folder+'/'+g.rel);
+   if(g.rel)out.push('roms/'+folder+'/'+g.rel);
   }else{
    const rel=((ts.roms||{})[low])||'';
-   if(rel)out.push('roms/'+ts.folder+'/'+rel);
+   if(rel)out.push('roms/'+folder+'/'+rel);
   }
  }
  const keys=[g.artStem||low,low];
  for(const slot of ['box','label']){
-  const fn=mediaFileFor(ts,slot,keys);
-  if(fn)out.push('roms/'+ts.folder+'/media/'+slot+'/'+fn);
+  const fn=mediaFileFor(ts,slot,keys,folder);
+  if(fn)out.push('roms/'+folder+'/'+mediaPathOf(ts,folder,slot,keys.find(function(k){return ((mediaFilesOf(ts,folder)||{})[slot]||{})[k];}),fn));
  }
  return out;
 }
@@ -2067,72 +2373,171 @@ async function retryFailed(){
  await runQueue(acts,true);
 }
 
-/* ---------- 防休眠：掌机端保持唤醒（合盖不断连）+ 这台设备 Wake Lock；10 分钟没有上传 / 文件操作自动关 ---------- */
-const AWKEY='bfm_awake',AW_IDLE=10*60*1000;
-let AW={on:false,lock:null,host:false,last:0};
+/* ---------- 防休眠：掌机端与网页端共享开关 + 倒计时选项（10 / 20 / 30 分钟 / 不限时） ---------- */
+const AWKEY='bfm_awake',AWLKEY='bfm_awake_limit';
+const AW_OPTS=[[600,'10 分钟'],[1200,'20 分钟'],[1800,'30 分钟'],[0,'不限时']];
+let AW={on:false,lock:null,host:false,limit:600,until:0,remaining:0,by:'',reason:'',syncAt:0,touchSent:0,why:'',synced:false};
+let AW_TIMER=null;
+function awMsg(t){try{if(typeof st==='function')st(t);else if(typeof toast==='function')toast(t)}catch(e){}}
+function awLabel(lim){for(let i=0;i<AW_OPTS.length;i++)if(AW_OPTS[i][0]===lim)return AW_OPTS[i][1];return '10 分钟'}
+function awLeft(){
+ if(!AW.on)return 0;
+ if(AW.limit===0)return -1;
+ let sec=AW.remaining-Math.floor((Date.now()-AW.syncAt)/1000);
+ return sec>0?sec:0;
+}
+function awmmss(sec){sec=Math.max(0,sec|0);let m=Math.floor(sec/60),s=sec%60;return (m<10?'0':'')+m+':'+(s<10?'0':'')+s}
+function awTitle(){
+ let base='掌机与网页联动的防休眠：';
+ if(!AW.on)return base+'点击选择倒计时开启（10 / 20 / 30 分钟 / 不限时）';
+ let s=base+'已开启（'+awLabel()+'）';
+ if(AW.limit>0)s+='，剩余 '+awmmss(awLeft())+'；无操作或传输自动关闭';
+ else s+='，不限时（需要手动关闭）';
+ if(!AW.lock&&AW.why==='noapi')s+='；当前 http 明文地址浏览器不允许阻止本机息屏（换 https 可生效）';
+ else if(!AW.lock&&AW.why==='denied')s+='；浏览器拒绝了本机 Wake Lock';
+ return s;
+}
 function renderAwake(){
  let b=document.getElementById('wk');if(!b)return;
- b.textContent=AW.on?(AW.lock?'☕ 防休眠：开':(AW.host?'☕ 防休眠：开（掌机）':'☕ 防休眠：开（受限）')):'☕ 防休眠：关';
+ let txt='☕ 防休眠：关';
+ if(AW.on){
+  txt='☕ 防休眠 '+(AW.limit===0?'不限时':awmmss(awLeft()));
+  if(!AW.lock&&!AW.host)txt+='（受限）';
+ }
+ b.textContent=txt;
  b.classList.remove('on');b.classList.remove('onwarn');
  if(AW.on)b.classList.add((AW.lock||AW.host)?'on':'onwarn');
- b.title=!AW.on
-  ?'掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉'
-  :(AW.host&&AW.lock?'掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏；10 分钟没有上传或文件操作会自动关掉'
-   :AW.host?'掌机已保持唤醒（合盖不断连）；这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https 打开可同时生效；10 分钟没有上传或文件操作会自动关掉'
-   :AW.lock?'正在阻止这台设备休眠；10 分钟没有上传或文件操作会自动关掉'
-   :'开关是开的，但还没能保持唤醒：换 https 打开，或确认掌机服务支持主机端防休眠');
+ b.title=awTitle();
 }
-function touchAct(){AW.last=Date.now()}
-function awakeHost(on){
- fetch('/api/awake?on='+(on?1:0),{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-  if(on&&!AW.on)return;
-  AW.host=!!(j&&j.ok&&j.host);renderAwake();
- }).catch(function(){if(!on){AW.host=false;renderAwake()}});
-}
-function awakeHold(){
- if(!AW.on)return;
- awakeHost(true);
- if(!(navigator.wakeLock&&navigator.wakeLock.request)){
-  AW.lock=null;renderAwake();
-  toast('防休眠已打开：掌机会保持唤醒，合盖也不断连（这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https 可同时生效）');
-  return;
+function awApply(j){
+ if(!j||!j.ok)return;
+ let first=!AW.synced;
+ let was=AW.on,waslim=AW.limit;
+ AW.synced=true;
+ AW.on=!!j.on;AW.host=!!j.host;
+ let lim=j.limit;
+ if(AW_OPTS.some(function(x){return x[0]===lim}))AW.limit=lim;
+ AW.until=j.until||0;AW.remaining=(j.remaining===undefined?0:j.remaining);AW.by=j.by||'';AW.reason=j.reason||'';
+ AW.syncAt=Date.now();
+ renderAwake();
+ if(first){if(AW.on)awHoldLock();return}
+ if(was&&!AW.on){
+  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
+  let why;
+  if(AW.reason==='idle')why='倒计时结束（'+awLabel(waslim)+'）';
+  else if(AW.by==='menu')why='掌机端关闭';
+  else if(AW.by==='web')why='网页端关闭';
+  else why='已关闭';
+  awMsg('防休眠已关闭（'+why+'）');
+ } else if(!was&&AW.on){
+  awHoldLock();
+  awMsg('防休眠已开启（已与掌机联动，'+awLabel()+'）');
+ } else if(was&&AW.on&&waslim!==AW.limit){
+  awMsg('防休眠倒计时改为 '+awLabel());
  }
+}
+function awPoll(){
+ if(document.hidden)return;
+ fetch('/api/awake',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awHoldLock(){
+ if(!AW.on)return;
+ if(!(navigator.wakeLock&&navigator.wakeLock.request)){
+  AW.lock=null;AW.why='noapi';renderAwake();return;
+ }
+ if(AW.lock)return;
  navigator.wakeLock.request('screen').then(function(l){
-  AW.lock=l;renderAwake();
-  toast('防休眠已打开：掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏（10 分钟没有上传或文件操作会自动关）');
+  AW.lock=l;AW.why='';renderAwake();
   l.addEventListener('release',function(){
    AW.lock=null;renderAwake();
-   if(AW.on&&document.visibilityState==='visible')setTimeout(awakeHold,600)});
+   if(AW.on&&document.visibilityState==='visible')setTimeout(awHoldLock,600);
+  });
  }).catch(function(e){
-  AW.lock=null;renderAwake();
-  toast('浏览器拒绝了这台设备的 Wake Lock：'+((e&&e.message)||e)+'（掌机端防休眠不受影响）');
+  AW.lock=null;AW.why='denied';renderAwake();
  });
- renderAwake();
+}
+function touchAct(){
+ if(!AW.on||AW.limit===0)return;
+ let now=Date.now();
+ if(now-AW.touchSent<5000){
+  if(AW.touchTimer)return;
+  AW.touchTimer=setTimeout(function(){AW.touchTimer=null;if(AW.on&&AW.limit>0)touchAct()},5200-(now-AW.touchSent)+10);
+  return;
+ }
+ AW.touchTimer=null;AW.touchSent=now;
+ AW.remaining=AW.limit;AW.syncAt=now;
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(AW.limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awCloseChoose(){
+ let d=document.getElementById('awChoose');if(d&&d.parentNode)d.parentNode.removeChild(d);
+}
+function awChooser(){
+ awCloseChoose();
+ let dark=document.documentElement.classList.contains('dark');
+ let d=document.createElement('div');d.id='awChoose';
+ d.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px';
+ let box=document.createElement('div');
+ box.style.cssText='background:'+(dark?'#1a212a':'#fff')+';color:'+(dark?'#e6edf5':'#222')+';border:1px solid '+(dark?'#33404e':'#e2e8ef')+';border-radius:14px;padding:16px 18px;max-width:340px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.4);font:14px -apple-system,system-ui,"Segoe UI",sans-serif';
+ let h=document.createElement('div');h.textContent='☕ 防休眠倒计时';h.style.cssText='font-weight:700;font-size:15px;margin-bottom:6px';box.appendChild(h);
+ let tip=document.createElement('div');tip.textContent=AW.on?'当前已开启，可改倒计时或关闭（与掌机端联动）：':'选择自动关闭的倒计时（开启后与掌机端联动）：';tip.style.cssText='font-size:12.5px;opacity:.75;margin-bottom:10px';box.appendChild(tip);
+ let row=document.createElement('div');row.style.cssText='display:flex;gap:8px;flex-wrap:wrap';
+ AW_OPTS.forEach(function(o){
+  let b=document.createElement('button');b.type='button';b.textContent=o[1];
+  let sel=(AW.on&&o[0]===AW.limit);
+  b.style.cssText='flex:1 1 45%;min-height:44px;border-radius:9px;border:1px solid '+(sel?'#3a7bd5':(dark?'#33404e':'#cfd8e3'))+';background:'+(sel?'#3a7bd5':(dark?'#232c37':'#f4f7fb'))+';color:'+(sel?'#fff':'inherit')+';font-size:14px;cursor:pointer';
+  b.onclick=function(){awCloseChoose();awakeStart(o[0]);};
+  row.appendChild(b);
+ });
+ box.appendChild(row);
+ let foot=document.createElement('div');foot.style.cssText='display:flex;justify-content:flex-end;gap:8px;margin-top:12px';
+ if(AW.on){
+  let off=document.createElement('button');off.type='button';off.textContent='关闭防休眠';
+  off.style.cssText='min-height:38px;padding:0 14px;border-radius:9px;border:1px solid '+(dark?'#7a3a45':'#e2a3ad')+';background:'+(dark?'#3a2026':'#fdeff1')+';color:'+(dark?'#ffb3bf':'#b3243a')+';cursor:pointer';
+  off.onclick=function(){awCloseChoose();awakeOff('手动关闭');};
+  foot.appendChild(off);
+ }
+ let c=document.createElement('button');c.type='button';c.textContent='取消';
+ c.style.cssText='min-height:38px;padding:0 16px;border-radius:9px;border:1px solid '+(dark?'#33404e':'#cfd8e3')+';background:transparent;color:inherit;cursor:pointer';
+ c.onclick=awCloseChoose;foot.appendChild(c);box.appendChild(foot);
+ d.appendChild(box);
+ d.addEventListener('click',function(e){if(e.target===d)awCloseChoose()});
+ document.body.appendChild(d);
+}
+function awakeStart(limit){
+ if(!AW_OPTS.some(function(x){return x[0]===limit}))limit=600;
+ AW.limit=limit;AW.on=true;AW.by='web';AW.reason='';AW.synced=true;
+ AW.remaining=(limit===0?-1:limit);AW.syncAt=Date.now();
+ try{localStorage.setItem(AWKEY,'1');localStorage.setItem(AWLKEY,String(limit))}catch(e){}
+ renderAwake();awHoldLock();
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+  awApply(j);
+  awMsg('防休眠已开启：'+awLabel(limit)+(limit===0?'（不限时，需手动关闭）':'（无操作或传输自动关闭，与掌机联动）'));
+ }).catch(function(){awMsg('防休眠已开启，但同步掌机失败，请检查连接')});
 }
 function awakeOff(why){
  let was=AW.on;
- AW.on=false;AW.host=false;
+ AW.on=false;AW.host=false;AW.remaining=0;AW.by='web';
  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
  try{localStorage.setItem(AWKEY,'0')}catch(e){}
- fetch('/api/awake?on=0',{cache:'no-store'}).catch(function(){});
+ fetch('/api/awake?on=0',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
  renderAwake();
- if(was&&why)toast('防休眠已关闭（'+why+'）');
+ if(was&&why)awMsg('防休眠已关闭（'+why+'）');
 }
-function awakeToggle(){
- if(AW.on){awakeOff('手动关闭');return}
- AW.on=true;AW.last=Date.now();
- try{localStorage.setItem(AWKEY,'1')}catch(e){}
- awakeHold();
+function awakeToggle(){awChooser()}
+function awInit(){
+ try{let s=parseInt(localStorage.getItem(AWLKEY)||'600',10);if(AW_OPTS.some(function(x){return x[0]===s}))AW.limit=s}catch(e){}
+ renderAwake();
+ awPoll();
+ if(AW_TIMER)clearInterval(AW_TIMER);
+ AW_TIMER=setInterval(function(){if(document.visibilityState==='visible')awPoll()},3000);
+ setInterval(renderAwake,500);
+ document.addEventListener('click',function(){touchAct()},true);
+ document.addEventListener('keydown',function(){touchAct()},true);
+ document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='visible'){awPoll();if(AW.on)awHoldLock()}
+ });
 }
-setInterval(function(){
- if(!AW.on)return;
- if(Date.now()-AW.last>AW_IDLE){awakeOff('10 分钟没有上传或文件操作');return}
- awakeHost(true);
-},20000);
-document.addEventListener('click',function(){touchAct()},true);
-document.addEventListener('keydown',function(){touchAct()},true);
-document.addEventListener('visibilitychange',function(){
- if(document.visibilityState==='visible'&&AW.on){awakeHost(true);if(!AW.lock)awakeHold()}});
+
 
 function themeToggle(){
  const d=document.documentElement.classList.toggle('dark');
@@ -2145,11 +2550,10 @@ function themeToggle(){
  syncViewBtns();syncModeBtns();syncCoverSize();initRomDrop();
  renderSummary();renderList();
  refreshTarget(true);
+ asPoll(true);
 })();
 
-AW.last=Date.now();
-if(localStorage.getItem(AWKEY)==='1'){AW.on=true;awakeHold()}
-renderAwake();
+awInit();
 </script>
 </body></html>
 """

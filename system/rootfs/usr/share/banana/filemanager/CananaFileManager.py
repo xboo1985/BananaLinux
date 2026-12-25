@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""掌机浏览器文件服务器（零依赖，只用 Python 标准库；纯中文独立版 1.0.10）。
+"""掌机浏览器文件服务器（零依赖，只用 Python 标准库；纯中文独立版 1.0.26）。
 
 Store 里的图标启动它（或在本目录 sh launch.sh / sh start.sh），同一 Wi-Fi 下手机或电脑
 打开 http://<掌机IP>:8081/ 即可；上传按 4 MB 分片，关掉页面再从原位置续传。
@@ -8,7 +8,7 @@ data/cert，本机有 openssl 时也可现生成）；浏览器提示证书不�
 
 功能：目录浏览 / 下载 / 上传（多选）/ 删除 / 重命名 / 新建文件夹；两个根
 （卡1 /data、卡2 /run/sd2 插着才显示）；排序、多选后一次打包下载 / 复制 / 移动 / 删除；
-游戏管理（22 平台 ROM 识别与封面匹配）、商店管理（在线安装 / 更新 / 卸载 BananaLinux 商店应用）。
+游戏管理（21 平台 ROM 识别与封面匹配）、商店管理（在线安装 / 更新 / 卸载 BananaLinux 商店应用，并支持导入本地应用 / Ports 与本地 Ports 管理）。
 """
 import os
 import sys
@@ -53,6 +53,11 @@ try:                      # 主机端防休眠（合盖不断连）：独立模�
 except Exception:         # pragma: no cover
     _awake = None
 
+try:                      # 素材刮削（封面 / 实体卡带 / 卡带标签）：独立模块
+    import media as _mediapage
+except Exception:         # pragma: no cover
+    _mediapage = None
+
 
 # ---------- 配置 ----------
 def _env_port(name, default):
@@ -86,6 +91,107 @@ PASSWORD = ""
 MAX_UPLOAD = 4 * 1024 * 1024 * 1024  # 4 GB
 CHUNK_MAX = 16 * 1024 * 1024        # 单个分片上限（前端用 4MB）
 CHUNK_READ = 256 * 1024             # 分片写盘时的读块大小
+APP_VERSION = "1.0.26"              # 版本号：与 menu.py VERSION / README / 发布包一致
+
+# ---------- 文本文件在线打开 / 编辑 / 保存（txt / md / 配置等） ----------
+TEXT_EXTS = {
+    ".txt", ".text", ".md", ".markdown", ".log", ".nfo", ".srt", ".ass", ".ssa",
+    ".ini", ".conf", ".cfg", ".json", ".xml", ".yml", ".yaml", ".toml",
+    ".properties", ".env", ".csv", ".tsv", ".lst", ".list", ".m3u", ".m3u8",
+    ".sh", ".bash", ".bat", ".cmd", ".ps1", ".py", ".lua", ".js", ".mjs", ".ts",
+    ".css", ".html", ".htm", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".go",
+    ".rs", ".sql", ".php", ".rb", ".dart", ".vue", ".desktop", ".service", ".rules",
+}
+TEXT_NAMES = {"readme", "license", "makefile", "dockerfile",
+              ".gitignore", ".gitattributes", ".editorconfig"}
+TEXT_MAX = 2 * 1024 * 1024       # 单个文本文件读取上限 2 MB
+TEXT_SAVE_MAX = 4 * 1024 * 1024  # 单个文本文件保存上限 4 MB
+TEXT_ENCODINGS = ("utf-8", "utf-8-sig", "gb18030", "utf-16", "latin-1")
+
+ICON_BY_EXT = {
+    ".md": "📝", ".markdown": "📝", ".txt": "📄", ".log": "📜", ".nfo": "📄",
+    ".srt": "💬", ".ass": "💬",
+    ".json": "⚙️", ".xml": "⚙️", ".yml": "⚙️", ".yaml": "⚙️", ".ini": "⚙️",
+    ".conf": "⚙️", ".cfg": "⚙️", ".toml": "⚙️", ".properties": "⚙️", ".env": "⚙️",
+    ".sh": "💻", ".py": "💻", ".js": "💻", ".lua": "💻", ".bat": "💻", ".cmd": "💻",
+    ".css": "🎨", ".html": "🌐", ".htm": "🌐",
+    ".gba": "🎮", ".gbc": "🎮", ".gb": "🎮", ".nds": "🎮", ".nes": "🎮", ".sfc": "🎮",
+    ".snes": "🎮", ".n64": "🎮",
+    ".zip": "📦", ".7z": "📦", ".rar": "📦", ".gz": "📦", ".tar": "📦",
+    ".png": "🖼️", ".jpg": "🖼️", ".jpeg": "🖼️", ".webp": "🖼️", ".gif": "🖼️", ".bmp": "🖼️",
+    ".mp3": "🎵", ".wav": "🎵", ".flac": "🎵", ".ogg": "🎵",
+    ".mp4": "🎬", ".mkv": "🎬", ".avi": "🎬",
+    ".apk": "📱", ".ttf": "🔤", ".otf": "🔤",
+}
+
+
+def is_text_name(name):
+    """按扩展名 / 常见无扩展名判断能否当文本打开编辑。"""
+    base = os.path.basename(name or "").lower()
+    if base in TEXT_NAMES:
+        return True
+    return os.path.splitext(base)[1] in TEXT_EXTS
+
+
+def file_icon(name, is_dir):
+    if is_dir:
+        return "📁"
+    return ICON_BY_EXT.get(os.path.splitext(name or "")[1].lower(), "📄")
+
+
+def read_text_file(path):
+    """读文本文件，返回 (text, encoding, size)；读不了时 text=None、第二项是错误说明。"""
+    stt = os.stat(path)
+    if stt.st_size > TEXT_MAX:
+        return None, "文件太大（上限 %s），请下载后编辑" % human_size(TEXT_MAX), stt.st_size
+    with open(path, "rb") as f:
+        raw = f.read(TEXT_MAX + 1)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig", stt.st_size
+        except UnicodeDecodeError:
+            return None, "不是有效的文本文件", stt.st_size
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16"), "utf-16", stt.st_size
+        except UnicodeDecodeError:
+            return None, "不是有效的文本文件", stt.st_size
+    if b"\x00" in raw[:4096]:
+        return None, "这不是文本文件（含二进制内容），无法编辑", stt.st_size
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), enc, stt.st_size
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1"), "latin-1", stt.st_size
+
+
+def save_text_file(path, text, encoding):
+    """原子写入文本文件：先写同目录临时文件再 os.replace，保留原权限位。"""
+    if encoding not in TEXT_ENCODINGS:
+        encoding = "utf-8"
+    data = text.encode(encoding)
+    d = os.path.dirname(path) or "."
+    tmp = os.path.join(d, ".%s.cfm-save" % os.path.basename(path))
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    except OSError:
+        pass
+    try:
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 SESSIONS = {}  # token -> (user, last_seen)
 
@@ -1964,9 +2070,189 @@ html.dark .bar select{background:#232c37;border-color:#33404e;color:#cfe0f2}
  body.selmode #mbar{display:none}
  html.dark #selbar.on{background:#141a21;border-top-color:#28313c;box-shadow:0 -4px 16px #0006}
 }
+/* ============ v1.0.23：MT 风格排版 / 右键菜单 / 框选 / 文本文件在线编辑 ============ */
+header nav.tabs{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header .hver{color:#8ea3b8;font-size:12px;white-space:nowrap;padding:0 4px;user-select:none;letter-spacing:.2px}
+main{max-width:1024px}
+main>table{background:#fff;border:1px solid #e6ebf1;border-radius:12px;border-collapse:separate;border-spacing:0;
+ box-shadow:0 2px 10px #0b254508;overflow:hidden}
+main>table th{padding:10px 12px;background:#f3f6f9;color:#5b6b7c;font-size:12.5px;font-weight:600;border-bottom:1px solid #e6ebf1}
+main>table td{padding:9px 12px;border-bottom:1px solid #f0f3f6;vertical-align:middle}
+main>table tbody tr:last-child td{border-bottom:0}
+main>table tbody tr[data-p]:hover{background:#f4f9ff}
+main>table tbody tr.picked{background:#e8f3ff}
+main>table tbody tr.picked td:first-child{box-shadow:inset 3px 0 0 #3a7bd5}
+main>table td:nth-child(2){font-weight:500}
+main>table td:nth-child(2) a{color:#17406b;vertical-align:middle}
+main>table td:nth-child(2) a.txlink::after{content:" ✎";font-size:11px;color:#8aa0b5}
+main>table .ico{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;margin-right:9px;
+ border-radius:8px;background:#eef4fb;font-size:16px;line-height:1;vertical-align:middle}
+main>table td.size{color:#6b7c8f;font-variant-numeric:tabular-nums}
+main>table td.date{color:#8595a7;font-variant-numeric:tabular-nums}
+main>table td.ops button,main>table td.ops a.btn{padding:3px 8px;margin:0 0 0 4px;font-size:12px;line-height:1.5;
+ border:1px solid #d7dee6;border-radius:6px;background:#fff;color:#33506b;vertical-align:middle}
+main>table td.ops button:hover,main>table td.ops a.btn:hover{background:#eaf3fd;border-color:#a9c6e5}
+main>table td.ops button.edit{color:#1a6b3c;border-color:#cfe6d6;background:#f6fcf8}
+main>table td.ops button.edit:hover{background:#e8f7ee;border-color:#9fd3b1}
+main>table td.ops button.del{color:#c0392b}
+main>table td.ops button.del:hover{background:#fdf0f0;border-color:#e6b3ae}
+html.dark header .hver{color:#8b9aab}
+html.dark main>table{background:#1a212a;border-color:#2c3642;box-shadow:none}
+html.dark main>table th{background:#222b36;color:#a9b7c6;border-bottom-color:#28313c}
+html.dark main>table td{border-bottom-color:#242e3a}
+html.dark main>table tbody tr[data-p]:hover{background:#1e2a38}
+html.dark main>table tbody tr.picked{background:#1d2c3d}
+html.dark main>table td:nth-child(2) a{color:#9fc8f0}
+html.dark main>table .ico{background:#232f3d}
+html.dark main>table td.ops button,html.dark main>table td.ops a.btn{background:#232c37;border-color:#33404e;color:#cfe0f2}
+html.dark main>table td.ops button:hover,html.dark main>table td.ops a.btn:hover{background:#2b3746;border-color:#44586b}
+html.dark main>table td.ops button.edit{color:#8fd9a8;border-color:#2e5a3d;background:#1b2a22}
+html.dark main>table td.ops button.del{color:#ef8a80}
+/* 右键菜单 */
+#ctx{position:fixed;z-index:420;display:none;min-width:188px;max-width:280px;padding:5px;background:#fff;
+ border:1px solid #d9e1ea;border-radius:11px;box-shadow:0 12px 34px #0b254526;font-size:13.5px;color:#22313f;user-select:none}
+#ctx.on{display:block}
+#ctx .ct{font-size:11.5px;color:#8b9aab;padding:4px 10px 5px;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ctx .ci{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:7px;cursor:pointer;white-space:nowrap}
+#ctx .ci:hover{background:#edf5ff}
+#ctx .ci .ic{width:20px;text-align:center;font-size:15px;flex:none}
+#ctx .ci .lb{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#ctx .ci.danger{color:#c0392b}
+#ctx .ci.danger:hover{background:#fdf0f0}
+#ctx .ci.off{color:#a9b6c4;cursor:default;pointer-events:none}
+#ctx .sep{height:1px;background:#edf1f5;margin:5px 6px}
+html.dark #ctx{background:#1a212a;border-color:#2c3642;color:#dfe6ee;box-shadow:0 12px 34px #0009}
+html.dark #ctx .ci:hover{background:#223040}
+html.dark #ctx .ci.danger:hover{background:#3a2020}
+html.dark #ctx .sep{background:#273240}
+/* 框选 */
+#boxsel{position:fixed;display:none;z-index:410;border:1px solid #3a7bd5;background:rgba(58,123,213,.12);
+ border-radius:3px;pointer-events:none}
+#boxsel.on{display:block}
+html.boxing,html.boxing *{user-select:none !important;-webkit-user-select:none !important}
+html.dark #boxsel{border-color:#6ea8f0;background:rgba(110,168,240,.16)}
+/* 文本文件在线编辑 */
+#txbox{position:fixed;inset:0;z-index:450;display:none;align-items:center;justify-content:center;background:rgba(12,20,30,.5);padding:18px}
+#txbox.on{display:flex}
+#txbox .tx{display:flex;flex-direction:column;width:960px;max-width:100%;height:78vh;max-height:100%;background:#fff;
+ border:1px solid #d6dde5;border-radius:14px;box-shadow:0 22px 60px #0006;overflow:hidden}
+#txbox .txh{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#f3f6f9;border-bottom:1px solid #e2e8ef;flex:none}
+#txbox .txico{font-size:18px;flex:none}
+#txbox .txname{font-weight:600;font-size:14.5px;color:#1a2b3c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#txbox .txmeta{font-size:12px;color:#7a8fa6;white-space:nowrap;flex:none}
+#txbox .txsp{flex:1}
+#txbox .txb{padding:6px 12px;font-size:13px;border:1px solid #ccd2da;border-radius:8px;background:#fff;color:#2b3e50;
+ cursor:pointer;font-family:inherit;flex:none}
+#txbox .txb:hover{background:#eef4fa}
+#txbox .txb.pri{background:#3a7bd5;border-color:#3a7bd5;color:#fff}
+#txbox .txb.pri:hover{background:#2f6ac0}
+#txbox .txb.on{background:#1f6f3f;border-color:#1f6f3f;color:#fff}
+#txbox .txb[disabled]{opacity:.55;cursor:default}
+#txbox .txb2{flex:1;display:flex;min-height:0;background:#fbfcfe}
+#txbox .txgutter{flex:none;padding:12px 8px 12px 10px;text-align:right;min-width:46px;overflow:hidden;white-space:pre;
+ font:14px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",Menlo,monospace;color:#9aa9b8;background:#f1f4f8;
+ border-right:1px solid #e4e9ef;user-select:none}
+#txbox #txedit{flex:1;min-width:0;padding:12px 14px;border:0;outline:0;resize:none;background:transparent;color:#1d2b39;
+ font:14px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",Menlo,monospace;white-space:pre;overflow:auto;tab-size:4}
+#txbox #txview{display:none;flex:1;min-width:0;padding:14px 22px;overflow:auto;font-size:14.5px;line-height:1.7;color:#22313f}
+#txbox.view #txedit,#txbox.view .txgutter{display:none}
+#txbox.view #txview{display:block}
+#txbox #txview h1,#txbox #txview h2,#txbox #txview h3{margin:.7em 0 .4em;line-height:1.35;color:#16283a}
+#txbox #txview h1{font-size:1.6em;border-bottom:1px solid #e4e9ef;padding-bottom:.25em}
+#txbox #txview h2{font-size:1.32em;border-bottom:1px solid #eef1f5;padding-bottom:.2em}
+#txbox #txview h3{font-size:1.14em}
+#txbox #txview p{margin:.55em 0}
+#txbox #txview ul,#txbox #txview ol{margin:.5em 0;padding-left:1.6em}
+#txbox #txview li{margin:.18em 0}
+#txbox #txview code{background:#eef2f7;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:.92em}
+#txbox #txview pre{background:#f1f4f8;border:1px solid #e2e8ef;border-radius:8px;padding:10px 12px;overflow:auto}
+#txbox #txview pre code{background:none;padding:0}
+#txbox #txview blockquote{margin:.6em 0;padding:4px 12px;border-left:4px solid #b9d3ee;background:#f4f8fd;color:#4a5f73;border-radius:0 6px 6px 0}
+#txbox #txview hr{border:0;border-top:1px solid #e2e8ef;margin:1em 0}
+#txbox #txview a{color:#2c6fbd}
+#txbox #txview table{border-collapse:collapse;margin:.6em 0;box-shadow:none;border-radius:0}
+#txbox #txview th,#txbox #txview td{border:1px solid #dde4ec;padding:5px 9px}
+#txbox #txview th{background:#f1f5fa}
+#txbox .txf{display:flex;justify-content:space-between;gap:10px;padding:7px 12px;font-size:12px;color:#7a8fa6;
+ background:#f3f6f9;border-top:1px solid #e2e8ef;flex:none;white-space:nowrap;overflow:hidden}
+#txbox #txdirty{color:#8da0b2}
+#txbox #txdirty.on{color:#c0392b;font-weight:600}
+html.dark #txbox{background:rgba(2,6,10,.66)}
+html.dark #txbox .tx{background:#151c24;border-color:#2c3642}
+html.dark #txbox .txh,html.dark #txbox .txf{background:#1a222c;border-color:#28313c}
+html.dark #txbox .txname{color:#e6edf5}
+html.dark #txbox .txb{background:#232c37;border-color:#33404e;color:#dfe6ee}
+html.dark #txbox .txb:hover{background:#2b3746}
+html.dark #txbox .txb.pri{background:#3a7bd5;border-color:#3a7bd5;color:#fff}
+html.dark #txbox .txb2{background:#12181f}
+html.dark #txbox .txgutter{background:#18202a;border-right-color:#28313c;color:#5f7184}
+html.dark #txbox #txedit{color:#dbe4ee}
+html.dark #txbox #txview{color:#d5dfe9}
+html.dark #txbox #txview h1,html.dark #txbox #txview h2,html.dark #txbox #txview h3{color:#eaf1f8}
+html.dark #txbox #txview h1,html.dark #txbox #txview h2{border-bottom-color:#28313c}
+html.dark #txbox #txview code{background:#232d39}
+html.dark #txbox #txview pre{background:#18212b;border-color:#28313c}
+html.dark #txbox #txview blockquote{background:#1a2430;border-left-color:#3a6ea5;color:#a9bbcd}
+html.dark #txbox #txview th,html.dark #txbox #txview td{border-color:#2c3642}
+html.dark #txbox #txview th{background:#202a35}
+html.dark #txbox #txview a{color:#7fb2e5}
+/* 手机竖屏：MT 风格紧凑列表 + 底栏 */
+@media (max-width:760px){
+ header{flex-wrap:wrap;gap:6px 8px;padding:7px 10px}
+ header h1{font-size:14.5px;margin:0;flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ header .hver{display:none}
+ header .sp{display:none}
+ header nav.tabs{order:5;flex:1 1 100%;display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:1px 0}
+ header nav.tabs::-webkit-scrollbar{display:none}
+ header nav.tabs .root,header nav.tabs .libtag{flex:0 0 auto;padding:6px 10px;font-size:12.5px;border-radius:8px;white-space:nowrap}
+ header #wk,header #th{flex:0 0 auto;padding:6px 8px;font-size:12px;border-radius:8px}
+ main{margin:8px auto 88px;padding:0 10px;max-width:100%}
+ .share{padding:8px 10px;font-size:12px;line-height:1.55}
+ .share .addr{font-size:11px;padding:3px 6px}
+ .bar{gap:6px;margin:8px 0}
+ .bar input,.bar button{min-height:40px;padding:8px 8px;font-size:13px;border-radius:9px}
+ .bar select{min-height:40px;padding:6px 8px;font-size:13px;border-radius:9px}
+ .bar input#nd{display:none}
+ .bar.sbar{margin-top:-2px}
+ .bar.sbar #sq{flex:1 1 100%;min-width:0}
+ main>table{display:block;width:100%;background:#fff;border:1px solid #e6ebf1;border-radius:14px;overflow:hidden;box-shadow:0 2px 10px #0b254508}
+ main>table thead{display:none}
+ main>table tbody{display:block}
+ main>table tr{display:grid;grid-template-columns:34px minmax(0,1fr) auto;grid-template-areas:"s n n" "s m m";
+  column-gap:6px;row-gap:1px;align-items:center;padding:9px 12px 8px 4px;margin:0;background:#fff;border:0;
+  border-bottom:1px solid #f0f3f6;border-radius:0}
+ main>table tr:last-child{border-bottom:0}
+ main>table tr.up{background:#f7f9fc}
+ main>table tr.picked{background:#e8f3ff}
+ main>table tr[data-p]{cursor:pointer;-webkit-tap-highlight-color:rgba(58,123,213,.08)}
+ main>table td{display:block;border:0;padding:0}
+ main>table td.s{grid-area:s;text-align:center;align-self:center}
+ main>table td.s input.ck{width:20px;height:20px;margin:0;vertical-align:middle}
+ main>table td:nth-child(2){grid-area:n;font-size:15px;line-height:1.4;word-break:break-all;min-width:0}
+ main>table td:nth-child(2) .ico{width:34px;height:34px;font-size:18px;border-radius:10px;margin-right:9px}
+ main>table td:nth-child(2) a{display:inline-block;padding:2px 0;vertical-align:middle}
+ main>table td.size{grid-area:m;justify-self:start;margin:0;padding-left:43px;font-size:12px;color:#8796a8;white-space:nowrap}
+ main>table td.date{grid-area:m;justify-self:end;margin:0;font-size:12px;color:#8796a8;white-space:nowrap}
+ main>table td.ops{display:none}
+ #selbar.on{gap:6px;padding:8px 10px calc(8px + env(safe-area-inset-bottom))}
+ #selbar button{flex:1 1 0;min-width:0;padding:8px 4px;min-height:46px;font-size:13px;border-radius:10px}
+ #selinfo{flex:1 1 100%}
+ #txbox{padding:0}
+ #txbox .tx{width:100%;height:100%;max-width:none;max-height:none;border-radius:0;border:0}
+ #txbox .txh{padding:8px;gap:5px}
+ #txbox .txname{font-size:13.5px}
+ #txbox .txmeta{display:none}
+ #txbox .txb{padding:6px 9px;font-size:12.5px;border-radius:8px}
+ #txbox #txedit{font-size:13px;padding:10px}
+ #txbox .txgutter{font-size:13px;padding:10px 6px;min-width:38px}
+ #txbox #txview{padding:12px 14px}
+}
+html.dark main>table tr{background:#1a212a;border-bottom-color:#242e3a}
+html.dark main>table tr.up{background:#1e2631}
+html.dark main>table tr.picked{background:#1d2c3d}
 </style></head><body>
-<header><h1>🍌 香蕉全能管理器</h1><span class="libtag">📁 文件管理</span><a class="root" href="@@LIBLINK@@" title="游戏管理">🎮 游戏管理</a><a class="root" href="@@STORELINK@@" title="商店管理">🛒 商店管理</a><a class="root" href="@@THEMELINK@@" title="主题管理">🎨 主题管理</a><span class="sp"></span><button id="wk" class="wk"
- onclick="awakeToggle()" title="掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉">☕ 防休眠：关</button><button
+<header><h1>🍌 香蕉全能管理器</h1><nav class="tabs"><span class="libtag">📁 文件管理</span><a class="root" href="@@LIBLINK@@" title="游戏管理">🎮 游戏管理</a><a class="root" href="@@STORELINK@@" title="商店管理">🛒 商店管理</a><a class="root" href="@@THEMELINK@@" title="主题管理">🎨 主题管理</a></nav><span class="sp"></span><span class="hver" title="CananaFileManager v@@VERSION@@ · Power by acggxx">v@@VERSION@@ · Power by acggxx</span><button id="wk" class="wk"
+ onclick="awakeToggle()" title="掌机与网页联动的防休眠开关：可选 10 / 20 / 30 分钟或 不限时倒计时">☕ 防休眠：关</button><button
  id="th" class="wk" onclick="themeToggle()" title="深色 / 浅色主题切换">🌙 深色</button>@@LANGSW@@</header>
 <main>
 @@SHARE@@
@@ -1976,8 +2262,8 @@ html.dark .bar select{background:#232c37;border-color:#33404e;color:#cfe0f2}
 <div class="bar"><span class="upbtns"><button onclick="document.getElementById('u').click()">⬆ 上传文件</button>
 <input id="u" type="file" multiple style="display:none" onchange="upload(this)">
 <button onclick="document.getElementById('ud').click()">📁 上传文件夹</button>
-<input id="ud" type="file" multiple webkitdirectory directory style="display:none" onchange="uploadDir(this)"></span>@@BKBTNS@@<span class="upbtns"><button onclick="document.getElementById('ur').click()" title="按游戏后缀自动归类到 roms/<机种>/ 目录">🎮 智能传游戏</button><input id="ur" type="file" multiple style="display:none" onchange="uploadRom(this)"></span>
-<input id="nd" placeholder="新文件夹名"><button onclick="mkdir()">新建文件夹</button>
+<input id="ud" type="file" multiple webkitdirectory directory style="display:none" onchange="uploadDir(this)"></span>@@BKBTNS@@
+<input id="nd" placeholder="新文件夹名"><button onclick="mkAsk()">新建文件夹</button>
 <button id="paste" class="off" disabled onclick="pasteClip()" title="先点某个文件的「复制」或「移动」">📋 粘贴</button>
 <button id="clipx" style="display:none" onclick="clipClear()" title="取消这次复制 / 移动并清空剪贴板">✕ 取消</button>
 <span id="st"></span></div>
@@ -1999,6 +2285,7 @@ html.dark .bar select{background:#232c37;border-color:#33404e;color:#cfe0f2}
 <div id="sres" class="sres"></div>
 <div id="selbar" class="selbar">
 <span id="selinfo" class="selinfo"></span>
+<button onclick="selAll()" title="选中当前文件夹里的全部项目">全选</button>
 <button onclick="selZip()" title="把选中的都打成一个 zip 下载">⬇ ZIP</button>
 <button onclick="selCopy()" title="复制选中的这些：打开目标文件夹再点「📋 粘贴」">复制</button>
 <button onclick="selMove()" title="移动选中的这些：打开目标文件夹再点「📋 粘贴」">移动</button>
@@ -2064,6 +2351,25 @@ html.dark .bar select{background:#232c37;border-color:#33404e;color:#cfe0f2}
   </div>
 </div></div>
 <div id="dropov"><div class="box">📥 松开即可上传<small>上传到：<b id="dropdir">根目录</b></small></div></div>
+<div id="boxsel"></div>
+<div id="ctx" role="menu"></div>
+<div id="txbox" role="dialog" aria-modal="true">
+ <div class="tx">
+  <div class="txh">
+   <span class="txico" id="txico">📝</span><span class="txname" id="txname"></span><span class="txmeta" id="txmeta"></span>
+   <span class="txsp"></span>
+   <button id="txprev" class="txb" type="button" onclick="txPreviewToggle()" title="Markdown 预览 / 回到编辑">👁 预览</button>
+   <button id="txsave" class="txb pri" type="button" onclick="txSave()" title="保存（Ctrl+S）">💾 保存</button>
+   <button class="txb" type="button" onclick="txClose()" title="关闭（Esc）">✕ 关闭</button>
+  </div>
+  <div class="txb2">
+   <div class="txgutter" id="txln" aria-hidden="true">1</div>
+   <textarea id="txedit" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" placeholder="文件内容…"></textarea>
+   <div id="txview" class="txview"></div>
+  </div>
+  <div class="txf"><span id="txst">就绪</span><span id="txdirty"></span></div>
+ </div>
+</div>
 <script>
 let R=@@ROOTJS@@, P=@@PATHJS@@;
 /* remember the last folder per card: switching to a card without the current folder goes back there */
@@ -2095,14 +2401,6 @@ function upUI(o){
  if(o.eta!=null&&o.eta!==L.eta){L.eta=o.eta;UE.eta.textContent=o.eta}
  if(o.cnt!=null&&o.cnt!==L.cnt){L.cnt=o.cnt;UE.cnt.textContent=o.cnt}}
 
-const ROM_MAP={nds:"roms/nds",gba:"roms/gba",gbc:"roms/gbc",gb:"roms/gb",nes:"roms/nes",fds:"roms/fds",sfc:"roms/snes",smc:"roms/snes",iso:"roms/psp",cso:"roms/psp",chd:"roms/psx",pbp:"roms/psx",z64:"roms/n64",n64:"roms/n64",v64:"roms/n64",md:"roms/megadrive",gen:"roms/megadrive",smd:"roms/megadrive",cia:"roms/3ds","3ds":"roms/3ds",p8:"roms/pico-8",gg:"roms/gamegear",sms:"roms/mastersystem",pce:"roms/pcengine",ws:"roms/wonderswan",wsc:"roms/wonderswancolor",ngp:"roms/ngp",ngc:"roms/ngpc",d64:"roms/c64",prg:"roms/c64"};
-function uploadRom(inp){
- let fs=[...inp.files];if(!fs.length)return;inp.value="";
- enqueue(fs.map(f=>{
-  let ext=(f.name.split(".").pop()||"").toLowerCase();
-  return {f:f,sub:ROM_MAP[ext]||"roms"};
- }),{path:"",folder:""});
-}
 function upload(inp){
  let fs=[...inp.files];if(!fs.length)return;inp.value='';
  /* 续传走自己的临时文件框，这里只管普通上传，互不干扰 */
@@ -2429,74 +2727,171 @@ function themeToggle(){
  renderTheme();touchAct();
  st(d?'已换成深色主题':'已换成浅色主题')}
 
-/* ---------- 防休眠：掌机端保持唤醒（合盖不断连）+ 这台设备 Wake Lock；10 分钟没有上传 / 文件操作自动关 ---------- */
-const AWKEY='bfm_awake',AW_IDLE=10*60*1000;
-let AW={on:false,lock:null,host:false,last:0};
+/* ---------- 防休眠：掌机端与网页端共享开关 + 倒计时选项（10 / 20 / 30 分钟 / 不限时） ---------- */
+const AWKEY='bfm_awake',AWLKEY='bfm_awake_limit';
+const AW_OPTS=[[600,'10 分钟'],[1200,'20 分钟'],[1800,'30 分钟'],[0,'不限时']];
+let AW={on:false,lock:null,host:false,limit:600,until:0,remaining:0,by:'',reason:'',syncAt:0,touchSent:0,why:'',synced:false};
+let AW_TIMER=null;
+function awMsg(t){try{if(typeof st==='function')st(t);else if(typeof toast==='function')toast(t)}catch(e){}}
+function awLabel(lim){for(let i=0;i<AW_OPTS.length;i++)if(AW_OPTS[i][0]===lim)return AW_OPTS[i][1];return '10 分钟'}
+function awLeft(){
+ if(!AW.on)return 0;
+ if(AW.limit===0)return -1;
+ let sec=AW.remaining-Math.floor((Date.now()-AW.syncAt)/1000);
+ return sec>0?sec:0;
+}
+function awmmss(sec){sec=Math.max(0,sec|0);let m=Math.floor(sec/60),s=sec%60;return (m<10?'0':'')+m+':'+(s<10?'0':'')+s}
+function awTitle(){
+ let base='掌机与网页联动的防休眠：';
+ if(!AW.on)return base+'点击选择倒计时开启（10 / 20 / 30 分钟 / 不限时）';
+ let s=base+'已开启（'+awLabel()+'）';
+ if(AW.limit>0)s+='，剩余 '+awmmss(awLeft())+'；无操作或传输自动关闭';
+ else s+='，不限时（需要手动关闭）';
+ if(!AW.lock&&AW.why==='noapi')s+='；当前 http 明文地址浏览器不允许阻止本机息屏（换 https 可生效）';
+ else if(!AW.lock&&AW.why==='denied')s+='；浏览器拒绝了本机 Wake Lock';
+ return s;
+}
 function renderAwake(){
  let b=document.getElementById('wk');if(!b)return;
- b.textContent=AW.on?(AW.lock?'☕ 防休眠：开':(AW.host?'☕ 防休眠：开（掌机）':'☕ 防休眠：开（受限）')):'☕ 防休眠：关';
+ let txt='☕ 防休眠：关';
+ if(AW.on){
+  txt='☕ 防休眠 '+(AW.limit===0?'不限时':awmmss(awLeft()));
+  if(!AW.lock&&!AW.host)txt+='（受限）';
+ }
+ b.textContent=txt;
  b.classList.remove('on');b.classList.remove('onwarn');
  if(AW.on)b.classList.add((AW.lock||AW.host)?'on':'onwarn');
- b.title=!AW.on
-  ?'掌机合盖不断连，并阻止这台设备（电脑 / 手机）空闲休眠、锁屏；10 分钟没有上传或文件操作会自动关掉'
-  :(AW.host&&AW.lock?'掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏；10 分钟没有上传或文件操作会自动关掉'
-   :AW.host?'掌机已保持唤醒（合盖不断连）；这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https://192.168.x.x:8444/ 打开可同时生效；10 分钟没有上传或文件操作会自动关掉'
-   :AW.lock?'正在阻止这台设备休眠；10 分钟没有上传或文件操作会自动关掉'
-   :'开关是开的，但还没能保持唤醒：换 https://192.168.x.x:8444/ 打开，或确认掌机服务支持主机端防休眠');
+ b.title=awTitle();
 }
-function touchAct(){AW.last=Date.now()}
-function awakeHost(on){
- fetch('/api/awake?on='+(on?1:0),{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-  if(on&&!AW.on)return;
-  AW.host=!!(j&&j.ok&&j.host);renderAwake();
- }).catch(function(){if(!on){AW.host=false;renderAwake()}});
-}
-function awakeHold(){
- if(!AW.on)return;
- awakeHost(true);
- if(!(navigator.wakeLock&&navigator.wakeLock.request)){
-  /* http 明文地址不是安全上下文，浏览器直接不给这个 API：掌机端仍然防休眠，这台设备如实标受限 */
-  AW.lock=null;AW.why='noapi';renderAwake();
-  st('防休眠已打开：掌机会保持唤醒，合盖也不断连（这个 http 地址浏览器不允许阻止这台设备自身休眠，换 https 可同时生效）');
-  return;
+function awApply(j){
+ if(!j||!j.ok)return;
+ let first=!AW.synced;
+ let was=AW.on,waslim=AW.limit;
+ AW.synced=true;
+ AW.on=!!j.on;AW.host=!!j.host;
+ let lim=j.limit;
+ if(AW_OPTS.some(function(x){return x[0]===lim}))AW.limit=lim;
+ AW.until=j.until||0;AW.remaining=(j.remaining===undefined?0:j.remaining);AW.by=j.by||'';AW.reason=j.reason||'';
+ AW.syncAt=Date.now();
+ renderAwake();
+ if(first){if(AW.on)awHoldLock();return}
+ if(was&&!AW.on){
+  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
+  let why;
+  if(AW.reason==='idle')why='倒计时结束（'+awLabel(waslim)+'）';
+  else if(AW.by==='menu')why='掌机端关闭';
+  else if(AW.by==='web')why='网页端关闭';
+  else why='已关闭';
+  awMsg('防休眠已关闭（'+why+'）');
+ } else if(!was&&AW.on){
+  awHoldLock();
+  awMsg('防休眠已开启（已与掌机联动，'+awLabel()+'）');
+ } else if(was&&AW.on&&waslim!==AW.limit){
+  awMsg('防休眠倒计时改为 '+awLabel());
  }
+}
+function awPoll(){
+ if(document.hidden)return;
+ fetch('/api/awake',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awHoldLock(){
+ if(!AW.on)return;
+ if(!(navigator.wakeLock&&navigator.wakeLock.request)){
+  AW.lock=null;AW.why='noapi';renderAwake();return;
+ }
+ if(AW.lock)return;
  navigator.wakeLock.request('screen').then(function(l){
   AW.lock=l;AW.why='';renderAwake();
-  st('防休眠已打开：掌机合盖不断连，这台设备也不会空闲休眠 / 锁屏（10 分钟没有上传或文件操作会自动关）');
   l.addEventListener('release',function(){
    AW.lock=null;renderAwake();
-   /* 切走标签页时浏览器会自己释放，回来要重新申请 */
-   if(AW.on&&document.visibilityState==='visible')setTimeout(awakeHold,600)});
+   if(AW.on&&document.visibilityState==='visible')setTimeout(awHoldLock,600);
+  });
  }).catch(function(e){
   AW.lock=null;AW.why='denied';renderAwake();
-  st('浏览器拒绝了这台设备的 Wake Lock：'+((e&&e.message)||e)+'（掌机端防休眠不受影响）');
  });
- renderAwake();
+}
+function touchAct(){
+ if(!AW.on||AW.limit===0)return;
+ let now=Date.now();
+ if(now-AW.touchSent<5000){
+  if(AW.touchTimer)return;
+  AW.touchTimer=setTimeout(function(){AW.touchTimer=null;if(AW.on&&AW.limit>0)touchAct()},5200-(now-AW.touchSent)+10);
+  return;
+ }
+ AW.touchTimer=null;AW.touchSent=now;
+ AW.remaining=AW.limit;AW.syncAt=now;
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(AW.limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
+}
+function awCloseChoose(){
+ let d=document.getElementById('awChoose');if(d&&d.parentNode)d.parentNode.removeChild(d);
+}
+function awChooser(){
+ awCloseChoose();
+ let dark=document.documentElement.classList.contains('dark');
+ let d=document.createElement('div');d.id='awChoose';
+ d.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px';
+ let box=document.createElement('div');
+ box.style.cssText='background:'+(dark?'#1a212a':'#fff')+';color:'+(dark?'#e6edf5':'#222')+';border:1px solid '+(dark?'#33404e':'#e2e8ef')+';border-radius:14px;padding:16px 18px;max-width:340px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.4);font:14px -apple-system,system-ui,"Segoe UI",sans-serif';
+ let h=document.createElement('div');h.textContent='☕ 防休眠倒计时';h.style.cssText='font-weight:700;font-size:15px;margin-bottom:6px';box.appendChild(h);
+ let tip=document.createElement('div');tip.textContent=AW.on?'当前已开启，可改倒计时或关闭（与掌机端联动）：':'选择自动关闭的倒计时（开启后与掌机端联动）：';tip.style.cssText='font-size:12.5px;opacity:.75;margin-bottom:10px';box.appendChild(tip);
+ let row=document.createElement('div');row.style.cssText='display:flex;gap:8px;flex-wrap:wrap';
+ AW_OPTS.forEach(function(o){
+  let b=document.createElement('button');b.type='button';b.textContent=o[1];
+  let sel=(AW.on&&o[0]===AW.limit);
+  b.style.cssText='flex:1 1 45%;min-height:44px;border-radius:9px;border:1px solid '+(sel?'#3a7bd5':(dark?'#33404e':'#cfd8e3'))+';background:'+(sel?'#3a7bd5':(dark?'#232c37':'#f4f7fb'))+';color:'+(sel?'#fff':'inherit')+';font-size:14px;cursor:pointer';
+  b.onclick=function(){awCloseChoose();awakeStart(o[0]);};
+  row.appendChild(b);
+ });
+ box.appendChild(row);
+ let foot=document.createElement('div');foot.style.cssText='display:flex;justify-content:flex-end;gap:8px;margin-top:12px';
+ if(AW.on){
+  let off=document.createElement('button');off.type='button';off.textContent='关闭防休眠';
+  off.style.cssText='min-height:38px;padding:0 14px;border-radius:9px;border:1px solid '+(dark?'#7a3a45':'#e2a3ad')+';background:'+(dark?'#3a2026':'#fdeff1')+';color:'+(dark?'#ffb3bf':'#b3243a')+';cursor:pointer';
+  off.onclick=function(){awCloseChoose();awakeOff('手动关闭');};
+  foot.appendChild(off);
+ }
+ let c=document.createElement('button');c.type='button';c.textContent='取消';
+ c.style.cssText='min-height:38px;padding:0 16px;border-radius:9px;border:1px solid '+(dark?'#33404e':'#cfd8e3')+';background:transparent;color:inherit;cursor:pointer';
+ c.onclick=awCloseChoose;foot.appendChild(c);box.appendChild(foot);
+ d.appendChild(box);
+ d.addEventListener('click',function(e){if(e.target===d)awCloseChoose()});
+ document.body.appendChild(d);
+}
+function awakeStart(limit){
+ if(!AW_OPTS.some(function(x){return x[0]===limit}))limit=600;
+ AW.limit=limit;AW.on=true;AW.by='web';AW.reason='';AW.synced=true;
+ AW.remaining=(limit===0?-1:limit);AW.syncAt=Date.now();
+ try{localStorage.setItem(AWKEY,'1');localStorage.setItem(AWLKEY,String(limit))}catch(e){}
+ renderAwake();awHoldLock();
+ fetch('/api/awake?on=1&limit='+encodeURIComponent(limit)+'&touch=1',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+  awApply(j);
+  awMsg('防休眠已开启：'+awLabel(limit)+(limit===0?'（不限时，需手动关闭）':'（无操作或传输自动关闭，与掌机联动）'));
+ }).catch(function(){awMsg('防休眠已开启，但同步掌机失败，请检查连接')});
 }
 function awakeOff(why){
  let was=AW.on;
- AW.on=false;AW.why='';AW.host=false;
+ AW.on=false;AW.host=false;AW.remaining=0;AW.by='web';
  try{if(AW.lock){AW.lock.release();AW.lock=null}}catch(e){}
  try{localStorage.setItem(AWKEY,'0')}catch(e){}
- fetch('/api/awake?on=0',{cache:'no-store'}).catch(function(){});
+ fetch('/api/awake?on=0',{cache:'no-store'}).then(function(r){return r.json()}).then(awApply).catch(function(){});
  renderAwake();
- if(was&&why)st('防休眠已关闭（'+why+'）');
+ if(was&&why)awMsg('防休眠已关闭（'+why+'）');
 }
-function awakeToggle(){
- if(AW.on){awakeOff('手动关闭');return}
- AW.on=true;AW.last=Date.now();
- try{localStorage.setItem(AWKEY,'1')}catch(e){}
- awakeHold();
+function awakeToggle(){awChooser()}
+function awInit(){
+ try{let s=parseInt(localStorage.getItem(AWLKEY)||'600',10);if(AW_OPTS.some(function(x){return x[0]===s}))AW.limit=s}catch(e){}
+ renderAwake();
+ awPoll();
+ if(AW_TIMER)clearInterval(AW_TIMER);
+ AW_TIMER=setInterval(function(){if(document.visibilityState==='visible')awPoll()},3000);
+ setInterval(renderAwake,500);
+ document.addEventListener('click',function(){touchAct()},true);
+ document.addEventListener('keydown',function(){touchAct()},true);
+ document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='visible'){awPoll();if(AW.on)awHoldLock()}
+ });
 }
-setInterval(function(){
- if(!AW.on)return;
- if(Date.now()-AW.last>AW_IDLE){awakeOff('10 分钟没有上传或文件操作');return}
- awakeHost(true);
-},20000);
-document.addEventListener('click',function(){touchAct()},true);
-document.addEventListener('keydown',function(){touchAct()},true);
-document.addEventListener('visibilitychange',function(){
- if(document.visibilityState==='visible'&&AW.on){awakeHost(true);if(!AW.lock)awakeHold()}});
+
 
 /* ---------- 断点续传：下次打开把没传完的任务全列出来 ---------- */
 const PKEY='bfm_tasks';
@@ -3244,6 +3639,7 @@ function navTo(url,replace){
    let ch=document.querySelector('header'),cm=document.querySelector('main');
    if(!nh||!nm||!ch||!cm){location.href=url;return}
    ch.innerHTML=nh.innerHTML;cm.innerHTML=nm.innerHTML;
+   PICK={};renderSel();
    /* header / main 是新换进来的，剪贴板按钮和防休眠开关要按当前状态重画一遍 */
    renderPaste();renderAwake();renderTheme();renderQ();renderActs();touchAct();
    try{let u=new URL(fu,location.href);
@@ -3323,12 +3719,369 @@ function walkEntry(en,base){
   })()
  })
 }
+/* ============ v1.0.23：新建文件夹（手机用弹窗名）、全选、文本编辑、右键菜单、框选 ============ */
+function mkAsk(){
+ let inp=document.getElementById('nd');
+ let n=(inp&&inp.offsetParent)?inp.value.trim():'';
+ if(!n){let v=window.prompt('新建文件夹名称：','');if(v==null)return;n=v.trim()}
+ if(!n)return;
+ fetch('/mk?root='+encodeURIComponent(R)+'&p='+encodeURIComponent(P)+'&n='+encodeURIComponent(n))
+  .then(r=>r.json()).then(j=>{st(j.ok?'已创建':j.error);if(j.ok){if(inp)inp.value='';setTimeout(refresh,300)}})
+}
+function selAll(){let a=document.getElementById('ckall');if(a){a.checked=true;pickAll(a)}}
+function syncPickedRows(){
+ let rows=document.querySelectorAll('main>table tbody tr[data-p]'),i;
+ for(i=0;i<rows.length;i++){
+  let p=rows[i].getAttribute('data-p'),on=!!PICK[p],ck=rows[i].querySelector('td.s input.ck');
+  if(ck)ck.checked=on;rows[i].classList.toggle('picked',on);
+ }
+ renderSel();
+}
+/* ---------- 文本文件在线打开 / 编辑 / 保存（txt / md / 配置等） ---------- */
+let TX={p:'',name:'',enc:'utf-8',orig:'',dirty:false,busy:false,md:false,saved:false};
+function txEl(id){return document.getElementById(id)}
+function txSetDirty(d){
+ TX.dirty=!!d;let e=txEl('txdirty'),b=txEl('txsave');
+ if(e){e.textContent=d?'● 已修改，未保存':'已保存';e.classList.toggle('on',!!d)}
+ if(b)b.disabled=!(d&&!TX.busy);
+}
+function txStatus(t){let e=txEl('txst');if(e)e.textContent=t}
+function txGutter(){
+ let ta=txEl('txedit'),ln=txEl('txln');if(!ta||!ln)return;
+ let n=ta.value.split('\\n').length;
+ if(ln.getAttribute('data-n')!==String(n)){
+  ln.setAttribute('data-n',String(n));
+  let s='';for(let i=1;i<=n;i++)s+=i+(i<n?'\\n':'');ln.textContent=s;
+ }
+ ln.scrollTop=ta.scrollTop;
+}
+function txOpen(p){
+ if(!p||TX.busy)return;
+ ctxHide();
+ TX.p=p;TX.saved=false;TX.busy=true;TX.dirty=false;
+ TX.name=decodeURIComponent(p).split('/').pop();
+ TX.md=/\\.(md|markdown)$/i.test(TX.name);
+ let box=txEl('txbox');box.classList.remove('view');box.classList.add('on');
+ let ta=txEl('txedit');ta.value='';ta.scrollTop=0;ta.scrollLeft=0;
+ txEl('txview').innerHTML='';txEl('txview').scrollTop=0;
+ txEl('txname').textContent=TX.name;txEl('txname').title=decodeURIComponent(p);
+ txEl('txmeta').textContent='读取中…';
+ txEl('txprev').style.display=TX.md?'':'none';
+ txEl('txprev').classList.remove('on');txEl('txprev').textContent='👁 预览';
+ txEl('txsave').disabled=true;
+ txEl('txdirty').textContent='';txEl('txdirty').classList.remove('on');
+ txStatus('正在读取文件…');
+ setTimeout(function(){try{ta.focus()}catch(e){}},30);
+ fetch('/api/text?root='+encodeURIComponent(R)+'&p='+encodeURIComponent(p),{cache:'no-store'})
+  .then(function(r){return r.json().catch(function(){return {ok:false,error:'服务返回异常 HTTP '+r.status}})})
+  .then(function(j){
+   TX.busy=false;
+   if(!j||!j.ok){txEl('txmeta').textContent='';txStatus('打开失败：'+((j&&j.error)||'读取失败'));return}
+   TX.enc=j.encoding||'utf-8';TX.orig=j.content||'';
+   ta.value=TX.orig;
+   txEl('txmeta').textContent=(j.size!=null?fmt(j.size):'')+(j.mtime?' · '+j.mtime:'')+' · '+(j.encoding||'');
+   txGutter();txSetDirty(false);
+   txStatus(TX.md?'编辑中 · 可点右上角「预览」看排版（Ctrl+S 保存）':'编辑中（Ctrl+S 保存）');
+  }).catch(function(e){
+   TX.busy=false;txEl('txmeta').textContent='';txStatus('读取失败：'+((e&&e.message)||e));
+  });
+}
+function txSave(){
+ if(TX.busy||!TX.p)return;
+ let ta=txEl('txedit');if(!ta)return;
+ if(ta.value===TX.orig){txSetDirty(false);txStatus('内容没有变化，无需保存');return}
+ TX.busy=true;txSetDirty(true);txStatus('正在保存…');
+ fetch('/api/text/save?root='+encodeURIComponent(R)+'&p='+encodeURIComponent(TX.p),{
+  method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({content:ta.value,encoding:TX.enc})
+ }).then(function(r){return r.json().catch(function(){return {ok:false,error:'服务返回异常 HTTP '+r.status}})})
+  .then(function(j){
+   TX.busy=false;
+   if(!j||!j.ok){txSetDirty(true);txStatus('保存失败：'+((j&&j.error)||'未知错误'));return}
+   TX.orig=ta.value;TX.saved=true;txSetDirty(false);
+   if(j.encoding)TX.enc=j.encoding;
+   txEl('txmeta').textContent=(j.size!=null?fmt(j.size):'')+(j.mtime?' · '+j.mtime:'')+' · '+TX.enc;
+   txStatus('已保存 '+(j.mtime||''));
+   try{st('已保存：'+TX.name)}catch(e){}
+  }).catch(function(e){
+   TX.busy=false;txSetDirty(true);txStatus('保存失败：'+((e&&e.message)||e));
+  });
+}
+function txClose(){
+ if(TX.busy)return;
+ if(TX.dirty&&!window.confirm('「'+TX.name+'」还有改动没保存，确定放弃并关闭？'))return;
+ let box=txEl('txbox');box.classList.remove('on');box.classList.remove('view');
+ let saved=TX.saved,name=TX.name;
+ TX.p='';TX.dirty=false;TX.saved=false;
+ txEl('txedit').value='';txEl('txview').innerHTML='';
+ if(saved){try{st('已保存：'+name)}catch(e){};setTimeout(function(){try{refresh()}catch(e){}},120)}
+}
+function mdInline(s){
+ s=s.replace(/`([^`]+)`/g,'<code>$1</code>');
+ s=s.replace(/!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)/g,function(m,a,u){return '<span style="color:#8b9aab">[图片：'+a+']</span>'});
+ s=s.replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g,function(m,t,u){
+  return /^(https?:|\\/|#|\\.)/i.test(u)?'<a href="'+u+'" target="_blank" rel="noopener">'+t+'</a>':t});
+ s=s.replace(/\\*\\*([^*]+)\\*\\*/g,'<strong>$1</strong>').replace(/__([^_]+)__/g,'<strong>$1</strong>');
+ s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>');
+ s=s.replace(/(^|[^*])\\*([^*\\n]+)\\*/g,'$1<em>$2</em>');
+ return s;
+}
+function mdToHtml(src){
+ let lines=String(src||'').replace(/\\r\\n?/g,'\\n').split('\\n'),out=[],i,list=null,inCode=false,code=[];
+ function closeList(){if(list){out.push('</'+list+'>');list=null}}
+ for(i=0;i<lines.length;i++){
+  let ln=lines[i];
+  if(/^\\s*```/.test(ln)){
+   if(!inCode){closeList();inCode=true;code=[]}
+   else{inCode=false;out.push('<pre><code>'+esc(code.join('\\n'))+'</code></pre>')}
+   continue;
+  }
+  if(inCode){code.push(ln);continue}
+  if(/^\\s*$/.test(ln)){closeList();continue}
+  let m=ln.match(/^(#{1,6})\\s+(.*)$/);
+  if(m){closeList();let lv=Math.min(4,m[1].length);
+   out.push('<h'+lv+'>'+mdInline(esc(m[2].trim()))+'</h'+lv+'>');continue}
+  if(/^\\s*([-*_])\\s*(\\1\\s*){2,}$/.test(ln)){closeList();out.push('<hr>');continue}
+  if(/^\\s*>\\s?/.test(ln)){closeList();out.push('<blockquote>'+mdInline(esc(ln.replace(/^\\s*>\\s?/,''))) +'</blockquote>');continue}
+  m=ln.match(/^\\s*[-*+]\\s+(.*)$/);
+  if(m){if(list!=='ul'){closeList();list='ul';out.push('<ul>')}out.push('<li>'+mdInline(esc(m[1]))+'</li>');continue}
+  m=ln.match(/^\\s*\\d+[.)]\\s+(.*)$/);
+  if(m){if(list!=='ol'){closeList();list='ol';out.push('<ol>')}out.push('<li>'+mdInline(esc(m[1]))+'</li>');continue}
+  closeList();
+  out.push('<p>'+mdInline(esc(ln))+'</p>');
+ }
+ if(inCode)out.push('<pre><code>'+esc(code.join('\\n'))+'</code></pre>');
+ closeList();
+ return out.join('\\n')||'<p style="color:#8b9aab">（空文件）</p>';
+}
+function txPreviewToggle(){
+ if(!TX.md)return;
+ let box=txEl('txbox'),view=!box.classList.contains('view');
+ if(view){
+  let ta=txEl('txedit');
+  txEl('txview').innerHTML=mdToHtml(ta.value);
+  box.classList.add('view');
+  txEl('txprev').textContent='✎ 编辑';txEl('txprev').classList.add('on');
+  txStatus('预览模式（'+(TX.dirty?'显示的是当前编辑内容，记得保存':'与文件一致')+'）');
+ }else{
+  box.classList.remove('view');
+  txEl('txprev').textContent='👁 预览';txEl('txprev').classList.remove('on');
+  txStatus('编辑中（Ctrl+S 保存）');
+  try{txEl('txedit').focus()}catch(e){}
+ }
+}
+(function(){
+ let ta=txEl('txedit');if(!ta)return;
+ ta.addEventListener('input',function(){
+  txGutter();txSetDirty(ta.value!==TX.orig);
+  if(TX.md&&txEl('txbox').classList.contains('view'))txEl('txview').innerHTML=mdToHtml(ta.value);
+ });
+ ta.addEventListener('scroll',function(){let g=txEl('txln');if(g)g.scrollTop=ta.scrollTop});
+ ta.addEventListener('keydown',function(e){
+  if(e.key==='Tab'&&!e.ctrlKey&&!e.altKey&&!e.metaKey){
+   e.preventDefault();
+   let s=ta.selectionStart,en=ta.selectionEnd,v=ta.value;
+   ta.value=v.slice(0,s)+'  '+v.slice(en);ta.selectionStart=ta.selectionEnd=s+2;
+   txGutter();txSetDirty(ta.value!==TX.orig);
+  }
+ });
+ let box=txEl('txbox');
+ if(box)box.addEventListener('mousedown',function(e){if(e.target===box)txClose()});
+})();
+document.addEventListener('keydown',function(e){
+ let box=txEl('txbox');if(!box||!box.classList.contains('on'))return;
+ if(e.key==='Escape'){e.preventDefault();e.stopPropagation();ctxHide();txClose();return}
+ if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key==='S')){e.preventDefault();e.stopPropagation();txSave();return}
+},true);
+/* ---------- 电脑网页端右键菜单：行操作 + 空白区操作 ---------- */
+let CTXMODE={type:'blank'};
+function ctxHide(){let el=document.getElementById('ctx');if(!el)return;el.classList.remove('on');el.innerHTML=''}
+function ctxItem(ic,lb,act,danger){
+ return '<div class="ci'+(danger?' danger':'')+'" data-act="'+act+'"><span class="ic">'+ic+'</span><span class="lb">'+lb+'</span></div>';
+}
+function ctxSep(){return '<div class="sep"></div>'}
+function ctxShow(x,y,html){
+ let el=document.getElementById('ctx');if(!el)return;
+ el.innerHTML=html;el.classList.add('on');
+ let r=el.getBoundingClientRect(),vw=window.innerWidth,vh=window.innerHeight;
+ if(x+r.width>vw-6)x=Math.max(6,vw-r.width-6);
+ if(y+r.height>vh-6)y=Math.max(6,vh-r.height-6);
+ el.style.left=x+'px';el.style.top=y+'px';
+}
+function ctxRun(act){
+ let m=CTXMODE,p=m.p;ctxHide();
+ if(act==='open'){
+  if(m.dir)srGo(srUrl(p));
+  else if(m.text)txOpen(p);
+  else location.href='/dl?root='+encodeURIComponent(R)+'&p='+encodeURIComponent(p);
+ }else if(act==='edit')txOpen(p);
+ else if(act==='dl')location.href='/dl?root='+encodeURIComponent(R)+'&p='+encodeURIComponent(p);
+ else if(act==='copy')clipSel('copy',p);
+ else if(act==='move')clipSel('move',p);
+ else if(act==='rename')rn(p);
+ else if(act==='del')del_(p);
+ else if(act==='zip')selZip();
+ else if(act==='mcopy')selCopy();
+ else if(act==='mmove')selMove();
+ else if(act==='mdel')selDel();
+ else if(act==='clearsel')selClear();
+ else if(act==='all')selAll();
+ else if(act==='refresh')refresh();
+ else if(act==='paste')pasteClip();
+ else if(act==='mk')mkAsk();
+ else if(act==='upload'){let u=document.getElementById('u');if(u)u.click()}
+}
+document.addEventListener('contextmenu',function(e){
+ let t=e.target;if(!t||!t.closest)return;
+ if(t.closest('#ctx,#txbox'))return;
+ if(t.closest('input,textarea,select'))return;
+ let tr=t.closest('main>table tbody tr[data-p]');
+ let inMain=t.closest('main');
+ if(!tr&&!inMain)return;
+ e.preventDefault();
+ if(tr){
+  let p=tr.getAttribute('data-p'),dir=tr.getAttribute('data-d')==='1',isText=tr.getAttribute('data-x')==='1';
+  if(!PICK[p]){PICK={};PICK[p]=1;syncPickedRows()}
+  let sel=pickList(),nm=decodeURIComponent(p).split('/').pop();
+  let h='<div class="ct" title="'+esc(decodeURIComponent(p))+'">'+esc(nm)+'</div>';
+  if(sel.length>1){
+   h+='<div class="ct" style="padding-top:0">已选 '+sel.length+' 项</div>'+ctxSep();
+   h+=ctxItem('📦','打包下载 ZIP（'+sel.length+' 项）','zip');
+   h+=ctxItem('📋','复制 '+sel.length+' 项','mcopy')+ctxItem('✂️','移动 '+sel.length+' 项','mmove');
+   h+=ctxSep()+ctxItem('🗑','删除 '+sel.length+' 项','mdel',true)+ctxSep()+ctxItem('✖','取消选择','clearsel');
+   CTXMODE={type:'multi',p:p,dir:dir,text:isText};
+  }else{
+   if(dir)h+=ctxItem('📂','打开文件夹','open');
+   else if(isText)h+=ctxItem('📝','打开编辑（可预览 Markdown）','edit');
+   if(dir)h+=ctxItem('📦','打包下载 ZIP','dl');
+   else h+=ctxItem('⬇','下载','dl');
+   h+=ctxSep()+ctxItem('📋','复制','copy')+ctxItem('✂️','移动','move');
+   h+=ctxSep()+ctxItem('✏️','重命名','rename')+ctxItem('🗑','删除','del',true);
+   CTXMODE={type:'one',p:p,dir:dir,text:isText};
+  }
+  ctxShow(e.clientX,e.clientY,h);
+  return;
+ }
+ let h='<div class="ct">文件管理</div>';
+ h+=ctxItem('🔄','刷新列表','refresh')+ctxItem('☑️','全选当前文件夹','all');
+ if(pickN()>0)h+=ctxItem('✖','取消选择（已选 '+pickN()+' 项）','clearsel');
+ h+=ctxSep();
+ if(clipList().length)h+=ctxItem('📋',(CLIP.mode==='move'?'粘贴（移动）':'粘贴')+'：'+CLIP.name,'paste');
+ h+=ctxItem('📁','新建文件夹','mk')+ctxItem('⬆','上传文件','upload');
+ CTXMODE={type:'blank'};
+ ctxShow(e.clientX,e.clientY,h);
+});
+document.addEventListener('click',function(e){
+ let el=e.target&&e.target.closest?e.target.closest('#ctx .ci'):null;
+ if(el){e.preventDefault();e.stopPropagation();ctxRun(el.getAttribute('data-act'));return}
+ if(e.target&&e.target.closest&&!e.target.closest('#ctx'))ctxHide();
+},true);
+window.addEventListener('scroll',function(){ctxHide()},true);
+window.addEventListener('resize',function(){ctxHide()});
+window.addEventListener('blur',function(){ctxHide()});
+/* ---------- 框选（鼠标在列表里拖出选框，框到哪几行就选中哪几行；按住 Ctrl 追加） ---------- */
+let BOX={on:false,x0:0,y0:0,moved:false,base:null};
+let SUPPRESS_CLICK=false;
+function boxApply(x1,y1,x2,y2){
+ let rows=document.querySelectorAll('main>table tbody tr[data-p]'),i;
+ let base=BOX.base||{};
+ PICK={};
+ for(let k in base)PICK[k]=1;
+ for(i=0;i<rows.length;i++){
+  let r=rows[i].getBoundingClientRect();
+  if(r.bottom<y1||r.top>y2||r.right<x1||r.left>x2)continue;
+  PICK[rows[i].getAttribute('data-p')]=1;
+ }
+ for(i=0;i<rows.length;i++){
+  let p=rows[i].getAttribute('data-p'),on=!!PICK[p],ck=rows[i].querySelector('td.s input.ck');
+  if(ck)ck.checked=on;rows[i].classList.toggle('picked',on);
+ }
+ renderSel();
+}
+document.addEventListener('mousedown',function(e){
+ if(e.button!==0)return;
+ let t=e.target;if(!t||!t.closest)return;
+ if(t.closest('#txbox,#ctx,button,a,input,select,textarea,label,#mbar,#selbar'))return;
+ if(!t.closest('main>table'))return;
+ BOX.on=true;BOX.moved=false;BOX.x0=e.clientX;BOX.y0=e.clientY;
+ BOX.base=(e.ctrlKey||e.metaKey)?(function(){let o={};for(let k in PICK)if(PICK[k])o[k]=1;return o})():null;
+ e.preventDefault();
+},true);
+document.addEventListener('mousemove',function(e){
+ if(!BOX.on)return;
+ let dx=e.clientX-BOX.x0,dy=e.clientY-BOX.y0;
+ if(!BOX.moved){
+  if(Math.abs(dx)<5&&Math.abs(dy)<5)return;
+  BOX.moved=true;
+  document.documentElement.classList.add('boxing');
+ }
+ let x1=Math.max(0,Math.min(BOX.x0,e.clientX)),y1=Math.min(BOX.y0,e.clientY);
+ let x2=Math.min(window.innerWidth,Math.max(BOX.x0,e.clientX)),y2=Math.max(BOX.y0,e.clientY);
+ let el=document.getElementById('boxsel');
+ if(el){el.style.left=x1+'px';el.style.top=y1+'px';el.style.width=Math.max(0,x2-x1)+'px';el.style.height=Math.max(0,y2-y1)+'px';el.classList.add('on')}
+ let vh=window.innerHeight;
+ if(e.clientY>vh-28)window.scrollBy(0,16);else if(e.clientY<28)window.scrollBy(0,-16);
+ boxApply(x1,y1,x2,y2);
+});
+document.addEventListener('mouseup',function(e){
+ if(e.button!==0||!BOX.on)return;
+ BOX.on=false;
+ let el=document.getElementById('boxsel');if(el)el.classList.remove('on');
+ document.documentElement.classList.remove('boxing');
+ if(BOX.moved){SUPPRESS_CLICK=true;setTimeout(function(){SUPPRESS_CLICK=false},60)}
+ BOX.moved=false;BOX.base=null;
+});
+/* ---------- 手机长按多选（MT 风格）：按住一行 0.45 秒切换选中 ---------- */
+let LP={timer:0,x:0,y:0,tr:null,fired:false};
+let LONGPRESSED=false;
+document.addEventListener('touchstart',function(e){
+ let t=e.target;if(!t||!t.closest||e.touches.length!==1)return;
+ if(t.closest('button,a,input,select,textarea,label,#ctx,#txbox,#mbar,#selbar,.ops'))return;
+ let tr=t.closest('main>table tbody tr[data-p]');if(!tr)return;
+ LP.x=e.touches[0].clientX;LP.y=e.touches[0].clientY;LP.tr=tr;LP.fired=false;
+ clearTimeout(LP.timer);
+ LP.timer=setTimeout(function(){
+  LP.fired=true;
+  let p=tr.getAttribute('data-p'),ck=tr.querySelector('td.s input.ck');
+  if(PICK[p]){delete PICK[p];if(ck)ck.checked=false;tr.classList.remove('picked')}
+  else{PICK[p]=1;if(ck)ck.checked=true;tr.classList.add('picked')}
+  renderSel();
+  try{if(navigator.vibrate)navigator.vibrate(15)}catch(x){}
+ },450);
+},{passive:true});
+document.addEventListener('touchmove',function(e){
+ if(!LP.timer)return;
+ let t=e.touches[0];
+ if(Math.abs(t.clientX-LP.x)>10||Math.abs(t.clientY-LP.y)>10){clearTimeout(LP.timer);LP.timer=0}
+},{passive:true});
+document.addEventListener('touchend',function(){
+ if(!LP.timer)return;
+ clearTimeout(LP.timer);LP.timer=0;
+ if(LP.fired){LP.fired=false;LONGPRESSED=true;setTimeout(function(){LONGPRESSED=false},400)}
+},{passive:true});
+/* 拖选 / 长按结束后吞掉紧跟其后的 click，避免误打开文件；手机点行空白处等于点名称 */
+document.addEventListener('click',function(e){
+ if(SUPPRESS_CLICK||LONGPRESSED){e.preventDefault();e.stopPropagation();SUPPRESS_CLICK=false;LONGPRESSED=false;return}
+ if(e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+ let t=e.target;if(!t||!t.closest)return;
+ if(t.closest('a,button,input,select,textarea,label,#ctx,#txbox,#mbar,#selbar'))return;
+ if(!window.matchMedia||!window.matchMedia('(max-width:760px)').matches)return;
+ let tr=t.closest('main>table tbody tr[data-p]');if(!tr)return;
+ if(t.closest('td.s'))return;
+ let a=tr.querySelector('td:nth-child(2) a');if(a)a.click();
+},true);
+/* 文本文件：点名称打开在线编辑器（无脚本时仍走 /dl 下载兜底） */
+document.addEventListener('click',function(e){
+ if(e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+ let a=e.target&&e.target.closest?e.target.closest('a.txlink'):null;if(!a)return;
+ let tr=a.closest('tr[data-p]');if(!tr)return;
+ e.preventDefault();e.stopPropagation();touchAct();
+ txOpen(tr.getAttribute('data-p'));
+},true);
 /* 每次打开页面：先恢复剪贴板、主题和防休眠开关，再看一眼有没有没传完的任务 */
 CLIP=clipLoad();renderPaste();
 renderTheme();
-AW.last=Date.now();
-if(localStorage.getItem(AWKEY)==='1'){AW.on=true;awakeHold()}
-renderAwake();
+awInit();
 rsMaybe();
 opAttach();
 </script></body></html>"""
@@ -4005,33 +4758,39 @@ def render_index(root_key, rel, entries, msg="", app=False):
         q = urllib.parse.quote(name)
         full = (rel + "/" + name).lstrip("/")
         qfull = urllib.parse.quote(full)
+        is_text = (not is_dir) and is_text_name(name)
         if is_dir:
-            icon, link, size_s = "📁", '/?root=%s&p=%s' % (root_key, qfull), "—"
+            icon, link, size_s = file_icon(name, True), '/?root=%s&p=%s' % (root_key, qfull), "—"
         else:
-            icon, link, size_s = "📄", '/dl?root=%s&p=%s' % (root_key, qfull), human_size(size)
+            icon, link, size_s = file_icon(name, False), '/dl?root=%s&p=%s' % (root_key, qfull), human_size(size)
         jsfull = html.escape(qfull).replace("'", "\\'")
         dl = '/dl?root=%s&p=%s' % (root_key, qfull)
-        dltip = "打包成 zip 下载" if is_dir else "下载文件"
-        rows += ('<tr data-p="%s" data-n="%s" data-s="%d" data-t="%d" data-d="%d">'
+        dltip = "打包成 zip 下载" if is_dir else ("下载文件" if not is_text else "下载文件（点名称可直接编辑）")
+        edit_btn = ('<button class="edit" onclick="txOpen(\'%s\')" title="打开编辑，支持 Markdown 预览">编辑</button>'
+                    % jsfull) if is_text else ''
+        rows += ('<tr data-p="%s" data-n="%s" data-s="%d" data-t="%d" data-d="%d" data-x="%d">'
                  '<td class="s"><input type="checkbox" class="ck" title="%s" onclick="pick(this)"></td>'
-                 '<td><span class="ico">%s</span><a href="%s">%s</a></td>'
+                 '<td><span class="ico">%s</span><a href="%s"%s>%s</a></td>'
                  '<td class="size">%s</td><td class="date">%s</td>'
                  '<td class="ops">'
-                 '<button class="opc" onclick="clipSel(\'copy\',\'%s\')" title="%s">%s</button>'
-                 '<button class="opc" onclick="clipSel(\'move\',\'%s\')" title="%s">%s</button>'
-                 '<a class="btn" href="%s" title="%s">⬇ %s</a>'
-                 '<button onclick="rn(\'%s\')">%s</button> '
-                 '<button class="del" onclick="del_(\'%s\')">%s</button></td></tr>'
+                 '%s'
+                 '<button class="opc" onclick="clipSel(\'copy\',\'%s\')" title="%s">复制</button>'
+                 '<button class="opc" onclick="clipSel(\'move\',\'%s\')" title="%s">移动</button>'
+                 '<a class="btn" href="%s" title="%s">⬇ 下载</a>'
+                 '<button onclick="rn(\'%s\')">重命名</button>'
+                 '<button class="del" onclick="del_(\'%s\')">删除</button></td></tr>'
                  % (qfull, qfull, 0 if is_dir else size, int(mtime_raw), 1 if is_dir else 0,
+                    1 if is_text else 0,
                     "勾上这一项",
-                    icon, link, html.escape(name), size_s, mtime,
+                    icon, link, (' data-text="1" class="txlink"' if is_text else ""),
+                    html.escape(name), size_s, mtime,
+                    edit_btn,
                     jsfull,
-                    "复制，然后到目标文件夹点「📋 粘贴」", "复制",
+                    "复制，然后到目标文件夹点「📋 粘贴」",
                     jsfull,
-                    "移动（剪切），然后到目标文件夹点「📋 粘贴」", "移动",
-                    dl, dltip, "下载",
-                    jsfull, "重命名",
-                    jsfull, "删除"))
+                    "移动（剪切），然后到目标文件夹点「📋 粘贴」",
+                    dl, dltip,
+                    jsfull, jsfull))
 
     msg_html = ('<div class="msg">%s</div>' % html.escape(msg)) if msg else ""
     addrs = local_addresses()
@@ -4078,17 +4837,35 @@ def render_index(root_key, rel, entries, msg="", app=False):
                .replace("@@LIBLINK@@", "/library?root=%s" % urllib.parse.quote(root_key))
                .replace("@@STORELINK@@", "/store?root=%s" % urllib.parse.quote(root_key))
                .replace("@@THEMELINK@@", "/themes?root=%s" % urllib.parse.quote(root_key))
+               .replace("@@MEDIALINK@@", "/media?root=%s" % urllib.parse.quote(root_key))
                .replace("@@BKBTNS@@", bk_btns)
                .replace("@@ROOTJS@@", json.dumps(root_key))
                .replace("@@PATHJS@@", json.dumps(rel))
+               .replace("@@VERSION@@", APP_VERSION)
                .replace("</body></html>", backup_ui_html() + "</body></html>"))
 
 
-# ---------- 网页「☕ 防休眠」的主机端保持（掌机合盖不断连） ----------
+# ---------- 防休眠：掌机菜单与网页端共享同一开关状态（awake.py，/run/banana/awake-holds/awake.json） ----------
+# 倒计时选项：10 / 20 / 30 分钟 / 不限时（0）；状态由两端共享，任意一端开关或改倒计时都会联动另一端。
 _AW_WEB_LOCK = threading.Lock()
-_AW_WEB = {"on": False, "until": 0.0}
-_AW_WEB_TTL = 240.0          # 浏览器 20 秒心跳续期；页面被直接杀掉时最多再保持 4 分钟
 _AW_WEB_WATCH = {"started": False}
+_AW_LIMITS = (600, 1200, 1800, 0)
+
+
+def _awake_view(st=None, host=None):
+    if st is None:
+        if _awake is not None:
+            st = _awake.get_state()
+        else:
+            st = {"on": False, "limit": 600, "until": 0.0, "remaining": 0, "by": "", "reason": ""}
+    lim = st.get("limit")
+    if lim not in _AW_LIMITS:
+        lim = 600
+    if host is None:
+        host = bool(_awake is not None and st.get("on"))
+    return {"ok": True, "on": bool(st.get("on")), "limit": lim, "until": st.get("until") or 0.0,
+            "remaining": st.get("remaining", 0), "by": st.get("by") or "",
+            "reason": st.get("reason") or "", "host": bool(host), "choices": list(_AW_LIMITS)}
 
 
 def _awake_watch_start():
@@ -4102,18 +4879,21 @@ def _awake_watch_start():
     def loop():
         last_reap = 0.0
         while True:
-            time.sleep(3.0)
-            now = time.time()
-            expired = False
-            with _AW_WEB_LOCK:
-                if _AW_WEB["on"] and now >= _AW_WEB["until"]:
-                    _AW_WEB["on"] = False
-                    _AW_WEB["until"] = 0.0
-                    expired = True
+            time.sleep(1.0)
             try:
-                if expired:
+                st = _awake.get_state()      # 到点会自动关并清掉持有标记
+                if st.get("on"):
+                    if st.get("limit", 0) > 0:
+                        try:                 # 正在传输也算有操作，持续续期
+                            if hud_status().get("state") == "run":
+                                st = _awake.touch("web")
+                        except Exception:
+                            pass
+                    _awake.acquire("web")
+                else:
                     _awake.release("web")
-                if now - last_reap >= 6.0:
+                now = time.time()
+                if now - last_reap >= 5.0:
                     last_reap = now
                     _awake.reap()
             except Exception:
@@ -4122,35 +4902,46 @@ def _awake_watch_start():
     threading.Thread(target=loop, name="awake-watch", daemon=True).start()
 
 
-def _awake_web_set(on):
-    """网页防休眠开关：on=True 打开 / 心跳续期，on=False 释放。返回主机端是否已保持。"""
+def _awake_web_set(on, limit=None, touch=False):
+    """网页端开关 / 改倒计时 / 续期：返回共享状态 + 主机端是否已保持。"""
     if _awake is None:
-        return False
-    now = time.time()
-    with _AW_WEB_LOCK:
-        if on:
-            _AW_WEB["on"] = True
-            _AW_WEB["until"] = now + _AW_WEB_TTL
-        else:
-            _AW_WEB["on"] = False
-            _AW_WEB["until"] = 0.0
+        return {"ok": True, "on": bool(on), "limit": 600 if limit is None else limit,
+                "until": 0.0, "remaining": 0, "by": "web", "reason": "", "host": False, "choices": list(_AW_LIMITS)}
     try:
         if on:
-            if _awake.acquire("web"):
-                _awake_watch_start()
-                return True
-        else:
-            _awake.release("web")
+            st = _awake.get_state()
+            if not st.get("on") or (limit is not None and limit != st.get("limit")):
+                st = _awake.set_state(True, limit=limit if limit is not None else st.get("limit"), by="web")
+            elif touch:
+                st = _awake.touch("web")
+            host = _awake.acquire("web")
+            _awake_watch_start()
+            return _awake_view(st, host)
+        st = _awake.set_state(False, by="web", reason="off")
+        _awake.release("web")
+        return _awake_view(st, False)
     except Exception:
         traceback.print_exc()
-    with _AW_WEB_LOCK:
-        _AW_WEB["on"] = False
-        _AW_WEB["until"] = 0.0
-    return False
+        return _awake_view()
+
+
+def _awake_status():
+    """只查询当前共享状态（不重置倒计时）；状态为开时确保主机端持有。"""
+    if _awake is None:
+        return _awake_view()
+    try:
+        st = _awake.get_state()
+        host = False
+        if st.get("on"):
+            host = _awake.acquire("web")
+            _awake_watch_start()
+        return _awake_view(st, host)
+    except Exception:
+        return _awake_view()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "CananaFileManager/1.0.10"
+    server_version = "CananaFileManager/" + APP_VERSION
     # 读超时：客户端宣称的长度比实际发的多时，别把线程吊死在那里
     timeout = 120
 
@@ -4376,6 +5167,119 @@ class Handler(http.server.BaseHTTPRequestHandler):
         q = self._begin()
         root_key = (q.get("root") or ["card1"])[0]
         rel = (q.get("p") or [""])[0]
+
+        # ---------- 文本文件在线保存：POST /api/text/save?root=&p=，请求体 {"content","encoding"} ----------
+        if u.path == "/api/text/save":
+            p = real_path(root_key, rel)
+            if not p or not os.path.exists(p):
+                return self._json({"ok": False, "error": "文件不存在"}, 404)
+            if os.path.isdir(p):
+                return self._json({"ok": False, "error": "不能写入文件夹"}, 400)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            if n <= 0:
+                return self._json({"ok": False, "error": "保存内容为空"}, 400)
+            if n > TEXT_SAVE_MAX + 65536:
+                self.close_connection = True
+                return self._json({"ok": False, "error": "内容太大（上限 %s）" % human_size(TEXT_SAVE_MAX)}, 413)
+            raw = b""
+            while len(raw) < n:
+                chunk = self.rfile.read(min(1 << 20, n - len(raw)))
+                if not chunk:
+                    break
+                raw += chunk
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return self._json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
+            if not isinstance(body, dict) or not isinstance(body.get("content"), str):
+                return self._json({"ok": False, "error": "缺少 content"}, 400)
+            text = body["content"]
+            enc = str(body.get("encoding") or "utf-8")
+            try:
+                if len(text.encode("utf-8", "ignore")) > TEXT_SAVE_MAX:
+                    return self._json({"ok": False, "error": "内容太大（上限 %s）" % human_size(TEXT_SAVE_MAX)}, 413)
+                save_text_file(p, text, enc)
+                stt = os.stat(p)
+                mt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stt.st_mtime))
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            return self._json({"ok": True, "size": stt.st_size, "mtime": mt,
+                               "encoding": enc if enc in TEXT_ENCODINGS else "utf-8"})
+
+        # ---------- 素材刮削：按勾选写入（apply）/ 启动在线刮削（scrape）；请求体 JSON ----------
+        if u.path in ("/api/media/apply", "/api/media/scrape", "/api/media/stop"):
+            if _mediapage is None:
+                return self._json({"ok": False, "error": "media module missing"}, 404)
+            base = root_path(root_key)
+            if base is None:
+                return self._json({"ok": False, "error": "这张卡没有插入或目录不存在"}, 404)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            if u.path == "/api/media/apply" and n <= 0:
+                return self._json({"ok": False, "error": "请求体为空"}, 400)
+            if n > (1 << 20):
+                self.close_connection = True
+                return self._json({"ok": False, "error": "请求体太大（上限 1 MB）"}, 413)
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            except Exception:
+                return self._json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
+            if u.path == "/api/media/scrape":
+                # 自动刮削第一阶段会从卡1 / 卡2 两张卡里找天马 / ES 素材；把现有卡根目录一起带上
+                if not isinstance(body, dict):
+                    body = {}
+                body.setdefault("roots", [p for _k, _lz, _le, p in ROOTS if os.path.isdir(p)])
+            try:
+                res = _mediapage.api(u.path, q, body, base)
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            return self._json(res)
+
+        # ---------- 商店管理：导入本地应用 / 导入本地 Ports（请求体为 ZIP 字节，?kind=app|ports&name=文件名） ----------
+        if u.path == "/api/store/import":
+            if _storepage is None:
+                return self._json({"ok": False, "error": "store module missing"}, 404)
+            kind = (q.get("kind") or ["app"])[0]
+            name = (q.get("name") or [""])[0]
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            if n <= 0:
+                return self._json({"ok": False, "error": "上传内容为空"}, 400)
+            lim = getattr(_storepage, "MAX_IMPORT_ZIP", 2 << 30)
+            if n > lim:
+                self.close_connection = True
+                return self._json({"ok": False, "error": "压缩包太大（%s，上限 %s）" % (human_size(n), human_size(lim))}, 413)
+            tmp = None
+            try:
+                os.makedirs(STATE_DIR, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=STATE_DIR, prefix="import-", suffix=".zip", delete=False) as tf:
+                    tmp = tf.name
+                    got = 0
+                    while got < n:
+                        b = self.rfile.read(min(1 << 20, n - got))
+                        if not b:
+                            break
+                        tf.write(b)
+                        got += len(b)
+                if got < n:
+                    return self._json({"ok": False, "error": "上传中断，请重试"}, 400)
+                res = _storepage.import_upload(kind, name, tmp)
+                return self._json(res)
+            except Exception as e:
+                return self._json({"ok": False, "error": "导入失败：%s" % e}, 500)
+            finally:
+                if tmp:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
 
         # ---------- 主题管理：导入本地主题 ZIP（请求体为 ZIP 字节，?name=文件名） ----------
         if u.path == "/api/themes/import":
@@ -4620,12 +5524,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         root_key = (q.get("root") or ["card1"])[0]
         rel = (q.get("p") or [""])[0]
 
-        # ---------- 网页「☕ 防休眠」：让掌机保持唤醒（合盖不断连） ----------
+        # ---------- 防休眠共享开关：掌机菜单与网页端联动（10/20/30 分钟 / 不限时） ----------
         if u.path == "/api/awake":
-            want = (q.get("on") or ["1"])[0].strip().lower()
+            wants = q.get("on")
+            if not wants:                      # 仅查询当前状态（网页轮询同步用）
+                return self._json(_awake_status())
+            want = str(wants[0]).strip().lower()
             on = want not in ("0", "false", "off", "no", "")
-            host = _awake_web_set(on)
-            return self._json({"ok": True, "on": bool(on), "host": bool(host)})
+            lim = None
+            lv = (q.get("limit") or [None])[0]
+            if lv is not None:
+                try:
+                    lim = int(lv)
+                    if lim not in _AW_LIMITS:
+                        lim = None
+                except (TypeError, ValueError):
+                    lim = None
+            touch = str((q.get("touch") or ["0"])[0]).strip().lower() in ("1", "true", "yes", "on")
+            return self._json(_awake_web_set(on, lim, touch))
 
         # ---------- 主题管理：页面 + 接口（BananaThemes 主题库） ----------
         if u.path in ("/themes", "/themes/"):
@@ -4643,10 +5559,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if u.path == "/api/themes/preview":
-            # 本地主题库预览图：直接读 data/theme 里主题 ZIP 内的图片（先在线匹配，在线没有才走这里）
+            # 本地主题库预览图：已安装主题（解压在 /data/banana/themes 的 JSON + 资源文件）里的图片（先在线匹配，在线没有才走这里）
             if _themepage is None:
                 return self.send_error(404, "themes module missing")
-            code, ctype, body = _themepage.preview_api((q.get("file") or [""])[0])
+            code, ctype, body = _themepage.preview_api((q.get("file") or [""])[0], (q.get("p") or [""])[0])
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "private, max-age=3600")
@@ -4662,6 +5578,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if _themepage is None:
                 return self._json({"ok": False, "error": "themes module missing"}, 404)
             return self._json(_themepage.api(u.path, q))
+
+        # ---------- 素材刮削：页面 + 接口（卡上素材包 → roms/<平台>/media/<槽位>） ----------
+        if u.path in ("/media", "/media/"):
+            if _mediapage is None:
+                return self.send_error(404, "media module missing")
+            if root_path(root_key) is None:
+                for _k, _lz, _le, _p in ROOTS:
+                    if os.path.isdir(_p):
+                        root_key = _k
+                        break
+            try:
+                awjs = getattr(_themepage, "AW_JS", "") if _themepage is not None else ""
+                awin = getattr(_themepage, "AW_INIT", "awInit();\n") if _themepage is not None else ""
+                body = _mediapage.render_page(root_key, ROOTS, awjs, awin).encode("utf-8")
+            except Exception as e:
+                return self.send_error(500, "media render failed: %s" % e)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if u.path.startswith("/api/media/"):
+            if _mediapage is None:
+                return self._json({"ok": False, "error": "media module missing"}, 404)
+            base = root_path(root_key)
+            if base is None:
+                return self._json({"ok": False, "error": "这张卡没有插入或目录不存在"}, 404)
+            try:
+                res = _mediapage.api(u.path, q, None, base)
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            return self._json(res)
 
         # ---------- 商店管理：页面 + 接口（包装 BananaOS 的 rocknixds-store） ----------
         if u.path in ("/store", "/store/"):
@@ -5004,6 +5954,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 XFER.pop(os.path.join(p, name), None)
             return self._json({"ok": True, "removed": removed})
 
+        # ---------- 文本文件在线打开：GET /api/text?root=&p= ----------
+        if u.path == "/api/text":
+            p = real_path(root_key, rel)
+            if not p or not os.path.exists(p):
+                return self._json({"ok": False, "error": "文件不存在"}, 404)
+            if os.path.isdir(p):
+                return self._json({"ok": False, "error": "这是文件夹，不能当文本编辑"}, 400)
+            try:
+                txt, enc, size = read_text_file(p)
+                stt = os.stat(p)
+                mt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stt.st_mtime))
+            except OSError as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            if txt is None:
+                return self._json({"ok": False, "error": enc}, 415)
+            return self._json({"ok": True, "content": txt, "encoding": enc, "size": size,
+                               "mtime": mt, "name": os.path.basename(p)})
+
         if u.path == "/dl":
             p = real_path(root_key, rel)
             if not p:
@@ -5204,7 +6172,11 @@ def serve_forever_once():
     global HTTPS_ON
     if _awake is not None:
         try:
-            _awake_web_set(False)
+            st = _awake.get_state()
+            if st.get("on"):
+                _awake.acquire("web")
+            else:
+                _awake.release("web")
             _awake_watch_start()
         except Exception:
             traceback.print_exc()

@@ -1,4 +1,4 @@
 # From the upstream release SHA256SUMS.txt, verified locally
-sha256  5ed6e51b9f6753eb90f6b7d7376c8bfc5a5bae3f425cf7e0b4fea48da7593fb9  linksave-v0.0.7-linux-aarch64.tar.gz
+sha256  4627ebb4ce720bfbfac2a2eb365465e1bb00065e8a92631ccea605739ce2413d  linksave-v0.0.10-linux-aarch64.tar.gz
 # Locally computed
 sha256  3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  LICENSE
