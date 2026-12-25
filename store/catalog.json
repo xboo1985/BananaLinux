@@ -1122,8 +1122,8 @@
       "players": "1",
       "releasedate": "20261220T000000",
       "accent": "#a07ae6",
-      "summary": "仅支持 RG DS Plus。运行 RPG Maker 2000/2003 游戏，支持中文游戏列表和游戏内设置。",
-      "description": "EasyRPG Player 0.8.1.1 (libretro core, aarch64) for RPG Maker 2000/2003 games. A Chinese/English game picker scans the roms/easyrpg folder on both cards for plain game folders and .zip, .lzh and .squashfs packs, and reads GBK titles from RPG_RT.ini so Chinese game names show correctly. The interface follows BananaOS's graphical profile: Pixelify Sans with a Fusion Pixel CJK fallback, accent and theme colours read from the system settings, and 3 px panels with a lit top band and a hard shadow. First run asks for Chinese or English and remembers the choice; long-press Home in a game opens a Chinese settings menu for shaders, scaling and controls. Long-press Select restarts the game, and quitting a game returns straight to the picker. Games, saves and caches in /data/roms/easyrpg stay untouched by an update or a removal. The app registers an [easyrpg] system on the shelf as a fallback and writes a 32x32 icon into the active theme; its installer and pre-remove hook are run by the Store so install and removal leave no registration behind. Made by xboo1985 (free software); the Store follows its GitHub releases.",
+      "summary": "支持 RG DS 与 RG DS Plus。运行 RPG Maker 2000/2003 游戏，支持中文游戏列表和游戏内设置。",
+      "description": "EasyRPG Player 0.8.2 (libretro core, aarch64) for RPG Maker 2000/2003 games. A Chinese/English game picker scans the roms/easyrpg folder on both cards for plain game folders and .zip, .lzh and .squashfs packs, and reads GBK titles from RPG_RT.ini so Chinese game names show correctly. The interface follows BananaOS's graphical profile: Pixelify Sans with a Fusion Pixel CJK fallback, accent and theme colours read from the system settings, and 3 px panels with a lit top band and a hard shadow. First run asks for Chinese or English and remembers the choice; long-press Home in a game opens a Chinese settings menu for shaders, scaling and controls. Long-press Select restarts the game, and quitting a game returns straight to the picker. Games, saves and caches in /data/roms/easyrpg stay untouched by an update or a removal. The app registers an [easyrpg] system on the shelf as a fallback and writes a 32x32 icon into the active theme; its installer and pre-remove hook are run by the Store so install and removal leave no registration behind. Made by xboo1985 (free software); the Store follows its GitHub releases.",
       "icon": "apps/easyrpg/icon.png",
       "screenshots": [
         "apps/easyrpg/screen-top.png",
@@ -1131,6 +1131,7 @@
         "apps/easyrpg/screen-picker.png"
       ],
       "devices": [
+        "rgds",
         "rgds-plus"
       ],
       "release": {
