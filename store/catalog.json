@@ -1225,6 +1225,61 @@
        "image": "assets/icon-256.png"
       }
      }
+    }  ,
+{
+    "id": "pocketrm",
+    "name": "PocketRM",
+    "tile": "PocketRM",
+    "kind": "app",
+    "developer": "xboo1985",
+    "genre": "Emulator",
+    "players": "1",
+    "releasedate": "20261225T000000",
+    "accent": "#c0392b",
+    "summary": "支持 RG DS 与 RG DS Plus。运行 RPG Maker XP/VX/VX Ace 游戏，直接从系统货架启动。",
+    "description": "PocketRM runs RPG Maker XP, VX and VX Ace games natively on BananaOS with mkxp-z 2.4.2 (GLES, aarch64). It follows the native-shelf design of EasyRPG for BananaOS: games go into roms/rpgss on either card as folders (with Game.ini and Game.rgss3a / Game.rgss2a / Game.rgssad) or .zip packs, appear straight on the main menu's RPG Maker (rpgss) shelf, and launch with EasyRPG-aligned controls. Missing covers are extracted from each game's own title screen (Graphics/Titles1, Graphics/Titles, or inside the encrypted archive) and scaled to 320x448; saves, settings and caches stay with the game and survive updates. F + Start force-quits a running game. The installer registers the [rpgss] system and a theme icon; the pre-remove hook removes them while keeping games and saves. Made by xboo1985 (free software); the Store follows its GitHub releases.",
+    "icon": "apps/pocketrm/icon.png",
+    "screenshots": [],
+    "devices": [
+      "rgds",
+      "rgds-plus"
+    ],
+    "release": {
+      "github": "xboo1985/PocketRM",
+      "tag_prefix": "v",
+      "asset": "PocketRM-v{version}-BananaOS-aarch64.zip"
+    },
+    "package": {
+      "root": "apps/pocketrm",
+      "dest": "/storage/.config/rocknixds/pocketrm",
+      "check": "launch.sh",
+      "executable": [
+        "launch.sh",
+        "launch-game.sh",
+        "install.sh",
+        "uninstall.sh",
+        "store-remove.sh",
+        "runtime/mkxp-z",
+        "bin/auto-cover.py",
+        "bin/merge-systems.py",
+        "bin/shelf-icon.py",
+        "bin/unpack-game.py"
+      ],
+      "version_file": "VERSION",
+      "version_match": "([0-9]+(?:[.][0-9]+)*)",
+      "post_install": "install.sh",
+      "pre_remove": "store-remove.sh"
+    },
+    "menu": {
+      "system": "pocketrm",
+      "folder": "/storage/.config/rocknixds/apps/pocketrm",
+      "entry": "PocketRM.sh",
+      "launch": "launch.sh",
+      "ports": false,
+      "media": {
+        "image": "assets/icon.png"
+      }
     }
+  }
   ]
 }
